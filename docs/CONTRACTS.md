@@ -48,6 +48,10 @@ All modules MUST use these exact case-sensitive strings:
 
 Every component supports `STATGUARD_MODE=sandbox` (default for local/CI) and `STATGUARD_MODE=cloud` via environment variables only — zero hardcoded mode branches in business logic.
 
+- **Env File Convention**:
+  - `.env` (gitignored): holds **Live Flagsmith Cloud** credentials (`STATGUARD_MODE=cloud`, Cloud `VITE_FLAGSMITH_ENV_KEY`, `FLAGSMITH_ENVIRONMENT_KEY`, `FLAGSMITH_API_KEY`).
+  - `.env.sandbox` (gitignored via `.env.*`): holds **isolated Local Flagsmith Sandbox** credentials (`STATGUARD_MODE=sandbox`, `http://127.0.0.1:8000/...`, `FLAGSMITH_API_KEY_127_0_0_1_8000`) so local/CI tests and negative proof runs never mix with or overwrite Cloud credentials.
+
 | Variable | Sandbox Value | Cloud Value | Consumer |
 | :--- | :--- | :--- | :--- |
 | `STATGUARD_MODE` | `sandbox` | `cloud` | All |
@@ -299,11 +303,30 @@ Note: `inference[variant_key]` is `null` whenever `n < 50` or (for `occurrence`)
   - Fire `flagsmith.trackEvent('session_reset_or_error')` when the user resets the workspace or triggers a schema/runtime execution error, and call `await flagsmith.flushEvents()`.
   - Flush on `beforeunload` / `pagehide`.
   - Render an unobtrusive verification footer (`data-testid="flagsmith-status-footer"`) showing: `Flag: workspace_onboarding_mode`, `Value`, `Variant`, `Source` (`SERVER`/`CACHE`/`DEFAULT_FLAGS`), and `Visitor ID`, plus a clearly labeled identity-switcher/new-visitor button for live demos.
-- **Clean Dead-Code Removal Contract**:
-  - Wrap the onboarding experiment branch cleanly in a dedicated module or clearly structured component (`app/src/components/OnboardingWorkspace.tsx`) with explicit markers:
-    - `// @statguard-flag-start: workspace_onboarding_mode`
-    - `// @statguard-flag-end: workspace_onboarding_mode`
-    so `agent/` can deterministically strip the losing `blank_canvas` branch and `useExperiment('workspace_onboarding_mode')` call while keeping valid, tested TypeScript/React code.
+- **Clean Dead-Code Removal Contract (Standardized Janitor Markers)**:
+  - All flag-dependent code in `app/` MUST use the exact markers below so `agent/` Dead-Code Janitor can deterministically retire `workspace_onboarding_mode` for any winning variant (`preloaded_starter` or `blank_canvas`), leaving zero `workspace_onboarding_mode` matches (`rg workspace_onboarding_mode app/` == 0 hits) and passing `npm run build && npm test`:
+    1. **Inline variant selection blocks**:
+       ```tsx
+       // @statguard-flag-select-start: workspace_onboarding_mode
+       // @statguard-flag-variant: active
+       const experimentFlag = useExperiment('workspace_onboarding_mode');
+       // @statguard-flag-variant-end
+       // @statguard-flag-variant: preloaded_starter
+       // ...JSX/logic rendered when preloaded_starter is active or shipped...
+       // @statguard-flag-variant-end
+       // @statguard-flag-variant: blank_canvas
+       // ...JSX/logic rendered when blank_canvas is active or shipped...
+       // @statguard-flag-variant-end
+       // @statguard-flag-select-end: workspace_onboarding_mode
+       ```
+       - When retiring the flag in favor of `<winner>` (`preloaded_starter` or `blank_canvas`), the Janitor deletes every `// @statguard-flag-variant: active` block and every losing `// @statguard-flag-variant: <loser>` block, unwraps the winning `// @statguard-flag-variant: <winner>` body verbatim (keeping code valid TypeScript/JSX), and removes the enclosing `select-start` / `select-end` marker lines.
+       - Any `flagsmith` experiment-specific imports or `defaultFlags` config in `app/` tied only to `workspace_onboarding_mode` MUST either live inside an `// @statguard-flag-variant: active` block or be cleanly removed when zero flags remain.
+    2. **Variant-only component files**:
+       - Line 1 MUST be `// @statguard-flag-only-for: <variant_key>` (e.g., `// @statguard-flag-only-for: blank_canvas` or `// @statguard-flag-only-for: preloaded_starter`).
+       - Janitor deletes files belonging to the losing variant and strips the marker comment from the winning variant's file.
+    3. **Experiment-only test files**:
+       - Line 1 MUST be `// @statguard-flag-only-during-experiment: workspace_onboarding_mode`.
+       - Janitor deletes experiment-only test files (while core app tests without that marker remain and continue to pass `npm run build && npm test`).
 
 ### 5.2 `sandbox/` & `scripts/setup/` (`sandbox`)
 - **Local Flagsmith Sandbox Server (`sandbox/`)**:
@@ -404,7 +427,7 @@ Note: `inference[variant_key]` is `null` whenever `n < 50` or (for `occurrence`)
     - On `APPROVE`:
       1. Completes experiment (`POST .../experiments/{id}/complete/` via `flagsmith api` or Management API client).
       2. Archives feature (`flagsmith feature update workspace_onboarding_mode --archive`).
-      3. Runs Dead-Code Janitor on `app/` to remove `workspace_onboarding_mode` and `blank_canvas` branch, verifies zero remaining occurrences via `rg`, and runs `app/` build + tests.
+      3. Runs Dead-Code Janitor on `app/` using the standardized Section 5.1 markers (`// @statguard-flag-select-start: workspace_onboarding_mode`, `// @statguard-flag-variant: active|<variant_key>`, `// @statguard-flag-variant-end`, `// @statguard-flag-select-end: workspace_onboarding_mode`, line-1 `// @statguard-flag-only-for: <variant_key>`, and line-1 `// @statguard-flag-only-during-experiment: workspace_onboarding_mode`) to remove `active` + losing branch/files, verify `rg workspace_onboarding_mode app/` returns 0 hits, and run `npm run build && npm test` inside `app/`.
       4. Creates git branch `chore/retire-workspace-onboarding-mode`, commits cleanup, and opens PR via `gh pr create` (skipped only when `--skip-pr` or `--dry-run` is explicitly passed).
   - `statguard scan-dead-code --flag <name> --path <dir> [--json]`
 

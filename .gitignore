@@ -31,6 +31,8 @@ sandbox/.state/
 
 # Logs & OS artifacts
 *.log
+!proof/*.log
+!proof/**/*.log
 .DS_Store
 
 # Sensitive proof / temporary artifacts
