@@ -1,0 +1,56 @@
+{
+  "mode": "dry_run_skip_pr",
+  "base": "main",
+  "head": "chore/retire-workspace-onboarding-mode",
+  "commit_sha": "6509f22040a0f5a1d200c5cad25c631a6e4b9788",
+  "title": "chore: retire workspace_onboarding_mode and ship preloaded_starter",
+  "experiment_id": 1,
+  "experiment_status": "completed",
+  "rollout_decision": "variant",
+  "rollout_variant": 1,
+  "feature_archived": true,
+  "remaining_flag_occurrences": 0,
+  "post_cleanup_build_passed": true,
+  "post_cleanup_tests_passed": true,
+  "evaluation_snapshot": {
+    "experiment_id": 1,
+    "feature_name": "workspace_onboarding_mode",
+    "verdict": "SHIP_READY",
+    "srm_p_value": 0.0771,
+    "winning_variant": "preloaded_starter",
+    "winning_variant_id": 1,
+    "goal_metrics": [
+      {
+        "metric_id": 1,
+        "name": "first_run_completed",
+        "control_n": 425,
+        "control_rate": 0.301176,
+        "variant_n": 375,
+        "variant_rate": 0.466667,
+        "lift": 0.549479,
+        "ci_low": 0.269025,
+        "ci_high": 0.829934,
+        "chance_to_win": 0.999938,
+        "additional_sessions_needed_per_arm": 0
+      }
+    ],
+    "guardrail_metrics": [
+      {
+        "metric_id": 2,
+        "name": "session_reset_or_error",
+        "control_n": 425,
+        "control_rate": 0.091765,
+        "variant_n": 375,
+        "variant_rate": 0.072,
+        "lift": -0.215385,
+        "ci_low": -0.585118,
+        "ci_high": 0.154349,
+        "chance_to_win": 0.873223,
+        "additional_sessions_needed_per_arm": null
+      }
+    ],
+    "reasons": [
+      "All gates passed: 'first_run_completed' lift=+54.9% 95% CI [+26.9%, +83.0%], chance_to_win=100.0%, SRM p=0.07709987174354177, guardrails healthy."
+    ]
+  }
+}

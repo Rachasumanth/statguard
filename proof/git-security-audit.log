@@ -1,0 +1,11 @@
+=== StatGuard Git & Secret Security Audit ===
+-- git check-ignore sensitive files --
+.gitignore:2:.env	.env
+.gitignore:3:.env.*	.env.sandbox
+.gitignore:5:flagsmith.env	flagsmith.env
+.gitignore:6:flagsmith.json	flagsmith.json
+-- git check-ignore proof/aa-baseline.log (expect exit 1) -> exit=1 --
+-- tracked sensitive files count: 0 --
+-- working tree files scanned: 85, secret findings: 0 --
+-- git log -p lines scanned: 20558, secret findings: 0 --
+RESULT: PASS (0 secret leaks in working tree, proof/, README.md, or git log -p)

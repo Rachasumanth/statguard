@@ -1,0 +1,17 @@
+{
+  "name": "statguard-traffic-sim",
+  "version": "1.0.0",
+  "description": "Deterministic Flagsmith experiment traffic simulator for StatGuard + Workspace Sandbox",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node simulate.mjs",
+    "test": "node --test test_simulator.mjs"
+  },
+  "dependencies": {
+    "@flagsmith/nodejs": "^9.5.0"
+  }
+}

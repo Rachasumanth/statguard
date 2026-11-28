@@ -1,0 +1,31 @@
+{
+  "tokenizer": "cl100k_base",
+  "unassisted_multi_endpoint": {
+    "endpoints": {
+      "/api/v1/environments/fs_sandbox_client_key/": 73,
+      "/api/v1/projects/1/features/": 249,
+      "/api/v1/environments/fs_sandbox_client_key/experiments/1/": 527,
+      "/api/v1/environments/fs_sandbox_client_key/experiments/1/results/": 663,
+      "/api/v1/environments/fs_sandbox_client_key/experiments/1/exposures/": 10
+    },
+    "bytes_breakdown": {
+      "/api/v1/environments/fs_sandbox_client_key/": 249,
+      "/api/v1/projects/1/features/": 983,
+      "/api/v1/environments/fs_sandbox_client_key/experiments/1/": 1751,
+      "/api/v1/environments/fs_sandbox_client_key/experiments/1/results/": 2465,
+      "/api/v1/environments/fs_sandbox_client_key/experiments/1/exposures/": 23
+    },
+    "total_tokens": 1522,
+    "total_bytes": 5471
+  },
+  "skill_assisted_flagsmith_statguard_ship": {
+    "skill_md_tokens": 1636,
+    "projected_check_tokens": 594,
+    "projected_eval_tokens": 377,
+    "payload_only_tokens": 971,
+    "payload_only_bytes": 3164,
+    "total_with_skill_md_tokens": 2607
+  },
+  "payload_token_reduction_pct": 36.2,
+  "tokens_saved_payload_only": 551
+}

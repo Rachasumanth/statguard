@@ -1,0 +1,66 @@
+=== Guardrail Block Evaluate ===
+$ /home/sumanth/Toggle Wars/statguard/agent/.venv/bin/statguard evaluate --experiment-id 1 --env-key fs_sandbox_client_key --json
+EXIT_CODE=2
+--- STDOUT ---
+{
+  "experiment_id": 1,
+  "feature_name": "workspace_onboarding_mode",
+  "verdict": "BLOCKED_GUARDRAIL",
+  "srm_p_value": 0.4795,
+  "winning_variant": "preloaded_starter",
+  "winning_variant_id": 1,
+  "goal_metrics": [
+    {
+      "metric_id": 1,
+      "name": "first_run_completed",
+      "control_n": 410,
+      "control_rate": 0.302439,
+      "variant_n": 390,
+      "variant_rate": 0.441026,
+      "lift": 0.45823,
+      "ci_low": 0.188638,
+      "ci_high": 0.727822,
+      "chance_to_win": 0.999568,
+      "additional_sessions_needed_per_arm": 0
+    }
+  ],
+  "guardrail_metrics": [
+    {
+      "metric_id": 2,
+      "name": "session_reset_or_error",
+      "control_n": 410,
+      "control_rate": 0.090244,
+      "variant_n": 390,
+      "variant_rate": 0.215385,
+      "lift": 1.386694,
+      "ci_low": 0.523982,
+      "ci_high": 2.249407,
+      "chance_to_win": 0.000815,
+      "additional_sessions_needed_per_arm": null
+    }
+  ],
+  "reasons": [
+    "Guardrail 'session_reset_or_error' regressed: lift=+138.7% 95% CI [+52.4%, +224.9%], chance_to_win=0.1% (< 5%)"
+  ]
+}
+--- STDERR ---
+
+
+=== Guardrail Block Ship Refusal ===
+$ /home/sumanth/Toggle Wars/statguard/agent/.venv/bin/statguard ship --experiment-id 1 --repo-root /home/sumanth/Toggle Wars/statguard --env-key fs_sandbox_client_key --skip-pr
+EXIT_CODE=2
+--- STDOUT ---
+=== StatGuard Evaluation: Experiment #1 (workspace_onboarding_mode) ===
+Verdict:          BLOCKED_GUARDRAIL
+Candidate/Winner: preloaded_starter (option_id=1)
+SRM p-value:      0.4795001221869535
+
+Metrics:
+  - [GOAL] first_run_completed: control=30.2% (n=410), variant=44.1% (n=390), lift=+45.8%, 95% CI=[+18.9%, +72.8%], win_prob=100.0%
+  - [GUARDRAIL] session_reset_or_error: control=9.0% (n=410), variant=21.5% (n=390), lift=+138.7%, 95% CI=[+52.4%, +224.9%], win_prob=0.1%
+
+Decision Reasons:
+  * Guardrail 'session_reset_or_error' regressed: lift=+138.7% 95% CI [+52.4%, +224.9%], chance_to_win=0.1% (< 5%)
+--- STDERR ---
+
+

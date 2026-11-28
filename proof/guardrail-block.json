@@ -1,0 +1,61 @@
+{
+  "simulation": {
+    "mode": "guardrail",
+    "seed": 42,
+    "total_sessions": 800,
+    "variant_counts": {
+      "control": 410,
+      "preloaded_starter": 390
+    },
+    "conversions": {
+      "control": 124,
+      "preloaded_starter": 172
+    },
+    "guardrail_events": {
+      "control": 37,
+      "preloaded_starter": 84
+    },
+    "stickiness_verified": true
+  },
+  "evaluation": {
+    "experiment_id": 1,
+    "feature_name": "workspace_onboarding_mode",
+    "verdict": "BLOCKED_GUARDRAIL",
+    "srm_p_value": 0.4795,
+    "winning_variant": "preloaded_starter",
+    "winning_variant_id": 1,
+    "goal_metrics": [
+      {
+        "metric_id": 1,
+        "name": "first_run_completed",
+        "control_n": 410,
+        "control_rate": 0.302439,
+        "variant_n": 390,
+        "variant_rate": 0.441026,
+        "lift": 0.45823,
+        "ci_low": 0.188638,
+        "ci_high": 0.727822,
+        "chance_to_win": 0.999568,
+        "additional_sessions_needed_per_arm": 0
+      }
+    ],
+    "guardrail_metrics": [
+      {
+        "metric_id": 2,
+        "name": "session_reset_or_error",
+        "control_n": 410,
+        "control_rate": 0.090244,
+        "variant_n": 390,
+        "variant_rate": 0.215385,
+        "lift": 1.386694,
+        "ci_low": 0.523982,
+        "ci_high": 2.249407,
+        "chance_to_win": 0.000815,
+        "additional_sessions_needed_per_arm": null
+      }
+    ],
+    "reasons": [
+      "Guardrail 'session_reset_or_error' regressed: lift=+138.7% 95% CI [+52.4%, +224.9%], chance_to_win=0.1% (< 5%)"
+    ]
+  }
+}

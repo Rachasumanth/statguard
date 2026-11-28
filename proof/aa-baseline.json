@@ -1,0 +1,61 @@
+{
+  "simulation": {
+    "mode": "aa",
+    "seed": 101,
+    "total_sessions": 600,
+    "variant_counts": {
+      "control": 309,
+      "preloaded_starter": 291
+    },
+    "conversions": {
+      "control": 97,
+      "preloaded_starter": 90
+    },
+    "guardrail_events": {
+      "control": 28,
+      "preloaded_starter": 23
+    },
+    "stickiness_verified": true
+  },
+  "evaluation": {
+    "experiment_id": 1,
+    "feature_name": "workspace_onboarding_mode",
+    "verdict": "BLOCKED_INCONCLUSIVE",
+    "srm_p_value": 0.462433,
+    "winning_variant": "preloaded_starter",
+    "winning_variant_id": 1,
+    "goal_metrics": [
+      {
+        "metric_id": 1,
+        "name": "first_run_completed",
+        "control_n": 309,
+        "control_rate": 0.313916,
+        "variant_n": 291,
+        "variant_rate": 0.309278,
+        "lift": -0.014773,
+        "ci_low": -0.249668,
+        "ci_high": 0.220122,
+        "chance_to_win": 0.450948,
+        "additional_sessions_needed_per_arm": null
+      }
+    ],
+    "guardrail_metrics": [
+      {
+        "metric_id": 2,
+        "name": "session_reset_or_error",
+        "control_n": 309,
+        "control_rate": 0.090615,
+        "variant_n": 291,
+        "variant_rate": 0.079038,
+        "lift": -0.127761,
+        "ci_low": -0.588909,
+        "ci_high": 0.333386,
+        "chance_to_win": 0.706439,
+        "additional_sessions_needed_per_arm": null
+      }
+    ],
+    "reasons": [
+      "95% credible interval [-25.0%, +22.0%] for 'first_run_completed' fails superiority check (<= 0 or win prob 45.1% < 95%)"
+    ]
+  }
+}

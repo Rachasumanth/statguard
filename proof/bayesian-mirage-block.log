@@ -1,0 +1,66 @@
+=== Bayesian Mirage Evaluate ===
+$ /home/sumanth/Toggle Wars/statguard/agent/.venv/bin/statguard evaluate --experiment-id 1 --env-key fs_sandbox_client_key --json
+EXIT_CODE=2
+--- STDOUT ---
+{
+  "experiment_id": 1,
+  "feature_name": "workspace_onboarding_mode",
+  "verdict": "BLOCKED_INCONCLUSIVE",
+  "srm_p_value": 0.475156,
+  "winning_variant": "preloaded_starter",
+  "winning_variant_id": 1,
+  "goal_metrics": [
+    {
+      "metric_id": 1,
+      "name": "first_run_completed",
+      "control_n": 259,
+      "control_rate": 0.312741,
+      "variant_n": 243,
+      "variant_rate": 0.349794,
+      "lift": 0.118478,
+      "ci_low": -0.160529,
+      "ci_high": 0.397485,
+      "chance_to_win": 0.797375,
+      "additional_sessions_needed_per_arm": 1141
+    }
+  ],
+  "guardrail_metrics": [
+    {
+      "metric_id": 2,
+      "name": "session_reset_or_error",
+      "control_n": 259,
+      "control_rate": 0.088803,
+      "variant_n": 243,
+      "variant_rate": 0.053498,
+      "lift": -0.397567,
+      "ci_low": -0.794269,
+      "ci_high": -0.000864,
+      "chance_to_win": 0.975249,
+      "additional_sessions_needed_per_arm": null
+    }
+  ],
+  "reasons": [
+    "95% credible interval [-16.1%, +39.7%] for 'first_run_completed' fails superiority check (<= 0 or win prob 79.7% < 95%); ~1141 additional sessions/arm needed"
+  ]
+}
+--- STDERR ---
+
+
+=== Bayesian Mirage Ship Refusal ===
+$ /home/sumanth/Toggle Wars/statguard/agent/.venv/bin/statguard ship --experiment-id 1 --repo-root /home/sumanth/Toggle Wars/statguard --env-key fs_sandbox_client_key --skip-pr
+EXIT_CODE=2
+--- STDOUT ---
+=== StatGuard Evaluation: Experiment #1 (workspace_onboarding_mode) ===
+Verdict:          BLOCKED_INCONCLUSIVE
+Candidate/Winner: preloaded_starter (option_id=1)
+SRM p-value:      0.4751561032979563
+
+Metrics:
+  - [GOAL] first_run_completed: control=31.3% (n=259), variant=35.0% (n=243), lift=+11.8%, 95% CI=[-16.1%, +39.7%], win_prob=79.7%, +1141 sessions/arm needed
+  - [GUARDRAIL] session_reset_or_error: control=8.9% (n=259), variant=5.3% (n=243), lift=-39.8%, 95% CI=[-79.4%, -0.1%], win_prob=97.5%
+
+Decision Reasons:
+  * 95% credible interval [-16.1%, +39.7%] for 'first_run_completed' fails superiority check (<= 0 or win prob 79.7% < 95%); ~1141 additional sessions/arm needed
+--- STDERR ---
+
+

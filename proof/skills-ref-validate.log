@@ -1,0 +1,27 @@
+=== Skill Validate ===
+$ skills-ref validate /home/sumanth/Toggle Wars/statguard/.claude/skills/flagsmith-statguard-ship
+EXIT_CODE=0
+--- STDOUT ---
+Valid skill: /home/sumanth/Toggle Wars/statguard/.claude/skills/flagsmith-statguard-ship
+--- STDERR ---
+
+
+=== Skill Read Properties ===
+$ skills-ref read-properties /home/sumanth/Toggle Wars/statguard/.claude/skills/flagsmith-statguard-ship
+EXIT_CODE=0
+--- STDOUT ---
+{
+  "name": "flagsmith-statguard-ship",
+  "description": "Evaluate Flagsmith experimentation Bayesian credible intervals, SRM, and guardrail gates via StatGuard, surface mandatory human APPROVE confirmation, complete the experiment, archive the retired feature flag, strip dead flag branches, run app build/tests, and open a cleanup PR.",
+  "license": "MIT",
+  "compatibility": "Requires Flagsmith CLI v2+, jq, rg, git, gh, Node.js/npm, and StatGuard CLI (Python 3.11+) in sandbox or cloud mode.",
+  "allowed-tools": "Bash(flagsmith:*) Bash(statguard:*) Bash(jq:*) Bash(rg:*) Bash(git:*) Bash(gh:*) Bash(npm:*)",
+  "metadata": {
+    "author": "StatGuard",
+    "version": "1.0.0",
+    "track": "Toggle Wars Track 04"
+  }
+}
+--- STDERR ---
+
+

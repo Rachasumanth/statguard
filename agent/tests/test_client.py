@@ -1,0 +1,232 @@
+"""Unit tests for dual-mode FlagsmithClient, env loading, CLI v2+ wrapper, and 429 handling."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import httpx
+import pytest
+
+from statguard_agent.client import (
+    FlagsmithClient,
+    SecretRedactor,
+    StatGuardApiError,
+    StatGuardConfigError,
+    host_scoped_var_name,
+    load_config,
+)
+
+
+def test_host_scoped_var_name() -> None:
+    assert host_scoped_var_name("FLAGSMITH_API_KEY", "http://127.0.0.1:8000") == (
+        "FLAGSMITH_API_KEY_127_0_0_1_8000"
+    )
+    assert host_scoped_var_name("FLAGSMITH_API_KEY", "http://my-host.local:9000") == (
+        "FLAGSMITH_API_KEY_my__host_local_9000"
+    )
+
+
+def test_load_config_sandbox_autodetect_respects_existing_env(tmp_path: Path) -> None:
+    (tmp_path / ".env.sandbox").write_text(
+        "\n".join(
+            [
+                "STATGUARD_MODE=sandbox",
+                "FLAGSMITH_ADMIN_API_URL=http://127.0.0.1:8000",
+                "FLAGSMITH_ENVIRONMENT_KEY=fs_sandbox_client_key",
+                "FLAGSMITH_API_KEY_127_0_0_1_8000=fs_sandbox_admin_token",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = load_config(
+        mode="sandbox",
+        repo_root=tmp_path,
+        environ={"FLAGSMITH_ADMIN_API_URL": "http://127.0.0.1:9123"},
+    )
+    assert cfg.mode == "sandbox"
+    assert cfg.admin_api_url == "http://127.0.0.1:9123"
+    assert cfg.env_key == "fs_sandbox_client_key"
+    assert cfg.api_key == "fs_sandbox_admin_token"
+
+
+def test_load_config_cloud_requires_real_credentials(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text(
+        "STATGUARD_MODE=cloud\nFLAGSMITH_ENVIRONMENT_KEY=your_client_side_environment_key\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(StatGuardConfigError):
+        load_config(mode="cloud", repo_root=tmp_path, environ={})
+
+
+def test_load_config_cloud_does_not_hit_edge_for_admin_url(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text(
+        "\n".join(
+            [
+                "STATGUARD_MODE=cloud",
+                "FLAGSMITH_API_URL=https://edge.api.flagsmith.com/api/v1/",
+                "FLAGSMITH_ENVIRONMENT_KEY=env_cloud_123",
+                "FLAGSMITH_API_KEY=secret_org_token_xyz",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_config(mode="cloud", repo_root=tmp_path, environ={})
+    assert cfg.mode == "cloud"
+    assert cfg.admin_api_url == "https://api.flagsmith.com"
+    assert cfg.env_key == "env_cloud_123"
+    assert cfg.api_key == "secret_org_token_xyz"
+
+
+def test_secret_redactor_strips_tokens_from_errors(tmp_path: Path) -> None:
+    secret_tok = "org_tok_super_secret_987654"
+    server_tok = "ser.server_secret_abc123"
+    (tmp_path / ".env").write_text(
+        f"FLAGSMITH_API_KEY={secret_tok}\nFLAGSMITH_ENVIRONMENT_KEY=env_public_key\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(mode="cloud", repo_root=tmp_path, environ={})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            500,
+            text=f"Upstream rejected Api-Key {secret_tok} and {server_tok}",
+        )
+
+    transport = httpx.MockTransport(handler)
+    with FlagsmithClient(cfg, transport=transport) as client:
+        with pytest.raises(StatGuardApiError) as exc_info:
+            client.get_experiment(1)
+
+    msg = str(exc_info.value)
+    assert secret_tok not in msg
+    assert server_tok not in msg
+    assert "<REDACTED>" in msg
+
+    redactor = SecretRedactor([secret_tok])
+    assert redactor.redact("Authorization: Bearer my_bearer_token_123") == (
+        "Authorization: Bearer <REDACTED>"
+    )
+
+
+def test_refresh_results_handles_429_gracefully(tmp_path: Path) -> None:
+    cfg = load_config(mode="sandbox", repo_root=tmp_path, environ={})
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.url.path.endswith("/results/refresh/"):
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "240"},
+                json={"detail": "Refresh throttled; once per 5 minutes"},
+            )
+        if request.url.path.endswith("/results/"):
+            return httpx.Response(200, json={"results": {"payload": {"srm_p_value": 0.71, "metrics": []}}})
+        return httpx.Response(404)
+
+    with FlagsmithClient(cfg, transport=httpx.MockTransport(handler)) as client:
+        refresh = client.refresh_results(1)
+        assert refresh.refreshed is False
+        assert refresh.rate_limited is True
+        assert refresh.retry_after == "240"
+
+        cached = client.get_results(1)
+        assert cached["results"]["payload"]["srm_p_value"] == 0.71
+
+    assert calls == [
+        ("POST", "/api/v1/environments/fs_sandbox_client_key/experiments/1/results/refresh/"),
+        ("GET", "/api/v1/environments/fs_sandbox_client_key/experiments/1/results/"),
+    ]
+
+
+def test_cli_api_and_archive_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = load_config(mode="sandbox", repo_root=tmp_path, environ={})
+    cfg.project_id = 1
+
+    recorded_cmds: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_run(cmd, *, input=None, text=None, capture_output=None, env=None, check=None):
+        recorded_cmds.append((list(cmd), dict(env or {})))
+        if "api" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"id": 1, "status": "running"}), stderr=""
+            )
+        # Simulate `flagsmith feature update ... --archive` failing so REST PATCH fallback executes
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="not supported on sandbox")
+
+    monkeypatch.setattr("statguard_agent.client.subprocess.run", fake_run)
+
+    patch_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH" and request.url.path == "/api/v1/projects/1/features/10/":
+            patch_bodies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"id": 10, "is_archived": True})
+        return httpx.Response(404)
+
+    with FlagsmithClient(
+        cfg,
+        transport=httpx.MockTransport(handler),
+        cli_executable="/usr/local/bin/flagsmith",
+    ) as client:
+        api_res = client.cli_api("api/v1/environments/fs_sandbox_client_key/experiments/1/", jq=".id")
+        assert api_res == {"id": 1, "status": "running"}
+        assert "--jq" in recorded_cmds[0][0]
+        assert recorded_cmds[0][1]["FLAGSMITH_ACCESS_TOKEN_127_0_0_1_8000"] == "fs_sandbox_admin_token"
+        assert "FLAGSMITH_API_KEY_127_0_0_1_8000" not in recorded_cmds[0][1]
+        assert recorded_cmds[0][1]["FLAGSMITH_API_URL"] == "http://127.0.0.1:8000"
+
+        archived, method = client.archive_feature(
+            project_id=1,
+            feature_id=10,
+            feature_name="workspace_onboarding_mode",
+        )
+        assert archived is True
+        assert method == "rest_fallback"
+        assert patch_bodies == [{"is_archived": True}]
+
+
+def test_cli_env_uses_master_api_key_when_dotted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = load_config(
+        mode="sandbox",
+        repo_root=tmp_path,
+        environ={"FLAGSMITH_API_KEY_127_0_0_1_8000": "org_prefix.master_secret_123"},
+    )
+    recorded_envs: list[dict[str, str]] = []
+
+    def fake_run(cmd, *, input=None, text=None, capture_output=None, env=None, check=None):
+        recorded_envs.append(dict(env or {}))
+        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+    monkeypatch.setattr("statguard_agent.client.subprocess.run", fake_run)
+    with FlagsmithClient(cfg, cli_executable="/usr/local/bin/flagsmith") as client:
+        client.cli_api("api/v1/organisations/")
+
+    assert recorded_envs[0]["FLAGSMITH_API_KEY_127_0_0_1_8000"] == "org_prefix.master_secret_123"
+    assert "FLAGSMITH_ACCESS_TOKEN_127_0_0_1_8000" not in recorded_envs[0]
+
+
+def test_archive_feature_uses_cli_when_successful(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = load_config(mode="sandbox", repo_root=tmp_path, environ={})
+
+    def fake_run(cmd, *, input=None, text=None, capture_output=None, env=None, check=None):
+        assert "feature" in cmd and "update" in cmd and "--archive" in cmd
+        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+    monkeypatch.setattr("statguard_agent.client.subprocess.run", fake_run)
+
+    with FlagsmithClient(
+        cfg,
+        transport=httpx.MockTransport(lambda req: httpx.Response(500)),
+        cli_executable="/usr/local/bin/flagsmith",
+    ) as client:
+        archived, method = client.archive_feature(
+            project_id=1,
+            feature_id=10,
+            feature_name="workspace_onboarding_mode",
+        )
+        assert archived is True
+        assert method == "cli"

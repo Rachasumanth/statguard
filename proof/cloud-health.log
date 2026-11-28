@@ -1,0 +1,5 @@
+=== Live Flagsmith Cloud Read-Only Health Check (Sanitized) ===
+GET edge.api.flagsmith.com/api/v1/flags/ -> 200 (flags_count=2)
+GET api.flagsmith.com/api/v1/environments/<REDACTED>/ -> 200 (project=56960, name=Development)
+GET warehouse-connections/ -> 200 (count=1, statuses=['created'])
+GET experiments/ -> 200 ([{"id": 1712, "name": "Workspace Onboarding Mode Test", "status": "running"}])
