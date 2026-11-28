@@ -1,0 +1,39 @@
+# Environment & Flagsmith secret files (never commit real keys or tokens)
+.env
+.env.*
+!.env.example
+flagsmith.env
+flagsmith.json
+
+# Node / frontend / JS tooling
+node_modules/
+dist/
+build/
+.vite/
+coverage/
+.nyc_output/
+*.tsbuildinfo
+
+# Python / virtualenv / caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local sandbox runtime state & databases
+sandbox/.state/
+*.sqlite3
+*.db
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+
+# Sensitive proof / temporary artifacts
+proof/**/*.env
+proof/**/*.key
+proof/raw/
