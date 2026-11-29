@@ -1,5 +1,11 @@
 # StatGuard — Bayesian Release Gate, OSS Stack & Agent Skill for Flagsmith
 
+[![Live Demo](https://img.shields.io/badge/Live_Demo-CloudFront_HTTPS-10b981?style=for-the-badge)](https://d36avlyfr4clp4.cloudfront.net/)
+[![Preview Treatment](https://img.shields.io/badge/Preview-preloaded__starter-3b82f6?style=for-the-badge)](https://d36avlyfr4clp4.cloudfront.net/?variant=preloaded_starter)
+
+> **Live Public Demo (`AWS S3 + CloudFront OAC` -> Flagsmith Cloud):** **[https://d36avlyfr4clp4.cloudfront.net/](https://d36avlyfr4clp4.cloudfront.net/)**
+> - **Instant variant previews (non-tracking):** [`?variant=preloaded_starter`](https://d36avlyfr4clp4.cloudfront.net/?variant=preloaded_starter) · [`?variant=blank_canvas`](https://d36avlyfr4clp4.cloudfront.net/?variant=blank_canvas) (click **Live Flagsmith** in `TelemetryHUD` or **New Visitor ID** to test live Flagsmith Cloud 50/50 bucketing and `$flag_exposure` / `first_run_completed` flushing).
+
 **StatGuard** is a production-safe Flagsmith experimentation suite spanning a live **API Contract Bench** web app (`app/`), a 1-command **Self-Hosted OSS Flagsmith** Docker stack (`deploy/`), a hardened **5-tool MCP server** (`statguard-mcp`) + Bayesian CLI (`statguard`), and a standalone **`agentskills.io` Agent Skill** (`flagsmith-statguard-ship`). It stops AI agents from shipping "90% green" Bayesian mirages or guardrail regressions, enforces an out-of-band HMAC challenge (`statguard confirm <challenge_id>`), snapshots Flagsmith state before mutations, and opens an automated dead-code cleanup PR after rollout.
 
 > ### Why This Matters to Flagsmith
@@ -54,6 +60,7 @@ Read-only Cloud output on live experiment `1712` ([`proof/cloud-cli-inspect.log`
 ```
 
 - **Live Cloud verified entities** ([`proof/cloud-health.log`](proof/cloud-health.log)): Project `56960`, Feature `308209` (`workspace_onboarding_mode`, variant option `38659` `preloaded_starter`), Metrics `1758` (`first_run_completed`, `up`) & `1759` (`session_reset_or_error`, `down`), Experiment `1712` (`running`).
+- **Live Cloud Web App Deployment** (AWS S3 `statguard-demo-897913033365-us-east-1` + CloudFront OAC `E3HRGUAT6VJAJ4`): [https://d36avlyfr4clp4.cloudfront.net/](https://d36avlyfr4clp4.cloudfront.net/) (`cd app && VITE_BASE_PATH=/ npm run build`, sync `dist/assets/` with `max-age=31536000, immutable` and `dist/index.html` with `no-cache, no-store, must-revalidate`, then invalidate `/*`).
 
 ### Option B: 1-Command Self-Hosted Open-Source Flagsmith (`oss`)
 
