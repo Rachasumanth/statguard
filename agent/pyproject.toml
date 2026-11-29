@@ -23,6 +23,7 @@ dev = [
 
 [project.scripts]
 statguard = "statguard_agent.cli:main"
+statguard-mcp = "statguard_agent.mcp_server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["statguard_agent"]

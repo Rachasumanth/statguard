@@ -1,0 +1,107 @@
+# Example plug-and-play GitHub Actions workflow for StatGuard statistical release gating.
+# Copy to `.github/workflows/statguard-gate.yml` (or call via `workflow_call`) and configure:
+#   Repository Secrets: FLAGSMITH_API_KEY, FLAGSMITH_ENV_KEY
+#   Repository Vars:    FLAGSMITH_EXP_ID, FLAGSMITH_MODE (defaults to "cloud")
+name: StatGuard Statistical Gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      experiment_id:
+        description: "Flagsmith experiment ID (defaults to vars.FLAGSMITH_EXP_ID)"
+        required: false
+        type: string
+      mode:
+        description: "StatGuard mode (cloud or sandbox)"
+        required: false
+        default: "cloud"
+        type: choice
+        options:
+          - cloud
+          - sandbox
+  workflow_call:
+    inputs:
+      experiment_id:
+        description: "Flagsmith experiment ID"
+        required: false
+        type: string
+      mode:
+        description: "StatGuard mode (cloud or sandbox)"
+        required: false
+        default: "cloud"
+        type: string
+    secrets:
+      FLAGSMITH_API_KEY:
+        required: true
+      FLAGSMITH_ENV_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  statguard-gate:
+    name: Evaluate Flagsmith Experiment Gate
+    runs-on: ubuntu-latest
+    env:
+      FLAGSMITH_API_KEY: ${{ secrets.FLAGSMITH_API_KEY }}
+      FLAGSMITH_ENV_KEY: ${{ secrets.FLAGSMITH_ENV_KEY || vars.FLAGSMITH_ENV_KEY }}
+      FLAGSMITH_ENVIRONMENT_KEY: ${{ secrets.FLAGSMITH_ENV_KEY || vars.FLAGSMITH_ENV_KEY }}
+      FLAGSMITH_EXP_ID: ${{ inputs.experiment_id || vars.FLAGSMITH_EXP_ID }}
+      FLAGSMITH_EXPERIMENT_ID: ${{ inputs.experiment_id || vars.FLAGSMITH_EXP_ID }}
+      FLAGSMITH_MODE: ${{ inputs.mode || vars.FLAGSMITH_MODE || 'cloud' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install StatGuard Agent
+        run: |
+          python -m pip install --upgrade pip
+          pip install ./agent
+
+      - name: Validate Flagsmith configuration
+        run: |
+          if [ -z "${FLAGSMITH_API_KEY:-}" ] || [ -z "${FLAGSMITH_ENV_KEY:-}" ] || [ -z "${FLAGSMITH_EXP_ID:-}" ]; then
+            echo "::error::Missing required Flagsmith config (FLAGSMITH_API_KEY, FLAGSMITH_ENV_KEY, FLAGSMITH_EXP_ID)."
+            exit 1
+          fi
+
+      - name: Run StatGuard Bayesian Gate Evaluation
+        id: gate
+        run: |
+          set +e
+          statguard --mode "${FLAGSMITH_MODE}" evaluate \
+            --experiment-id "${FLAGSMITH_EXP_ID}" \
+            --env-key "${FLAGSMITH_ENV_KEY}" \
+            --json > gate-report.json
+          rc=$?
+          set -e
+
+          echo "exit_code=${rc}" >> "${GITHUB_OUTPUT}"
+
+          if [ -s gate-report.json ]; then
+            echo "### StatGuard Gate Report" >> "${GITHUB_STEP_SUMMARY}"
+            echo '```json' >> "${GITHUB_STEP_SUMMARY}"
+            cat gate-report.json >> "${GITHUB_STEP_SUMMARY}"
+            echo '```' >> "${GITHUB_STEP_SUMMARY}"
+            cat gate-report.json
+          fi
+
+          if [ "$rc" -eq 2 ]; then
+            echo "::error::StatGuard statistical gate blocked release (exit 2: mirage, guardrail regression, SRM, or insufficient data)."
+            exit 2
+          elif [ "$rc" -ne 0 ]; then
+            echo "::error::StatGuard gate evaluation failed with exit code ${rc}."
+            exit "$rc"
+          fi

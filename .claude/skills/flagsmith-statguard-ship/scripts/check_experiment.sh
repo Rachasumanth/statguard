@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Token-efficient inspection of a Flagsmith experiment and projected Bayesian results.
-# Uses `flagsmith api ... --json --jq` so bloated timeseries and audit metadata never enter context.
+# Token-efficient inspection of a Flagsmith experiment via official `flagsmith api ... --json --jq`.
+# Emits compact single-line JSON with only required decision fields.
 
 set -euo pipefail
 
@@ -12,13 +12,13 @@ usage() {
   cat <<'EOF'
 Usage: check_experiment.sh [OPTIONS]
 
-Fetch a compact Flagsmith experiment + projected results summary using CLI v2+ --jq filters.
+Fetch a compact Flagsmith experiment + projected results summary using CLI v2+ --json --jq.
 
 Options:
   --experiment-id ID   Experiment ID (default: $FLAGSMITH_EXPERIMENT_ID or 1)
   --env-key KEY        Flagsmith environment key (default: $FLAGSMITH_ENVIRONMENT_KEY)
-  --mode MODE          sandbox | cloud (default: $STATGUARD_MODE or sandbox)
-  --repo-root PATH     Repository root for loading .env/.env.sandbox
+  --mode MODE          cloud | sandbox (auto-detected when unset)
+  --repo-root PATH     Repository root for optional .env/.env.sandbox
   --refresh            Invoke POST .../results/refresh/ first (handles 429 rate limit)
   --help               Show this help message
 EOF
@@ -42,16 +42,15 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-statguard_init_env "${MODE_ARG:-${STATGUARD_MODE:-sandbox}}" "${REPO_ROOT}"
+statguard_init_env "${MODE_ARG}" "${REPO_ROOT}"
 EXP_ID="${EXP_ID:-${FLAGSMITH_EXPERIMENT_ID:-1}}"
 ENV_KEY="$(statguard_resolve_env_key "${ENV_KEY_ARG}")"
 
 if ! command -v jq >/dev/null 2>&1; then
-  echo "Error: jq is required for token-efficient JSON projection." >&2
+  echo "Error: jq is required." >&2
   exit 1
 fi
 
-REFRESH_STATUS="skipped"
 if [[ "${DO_REFRESH}" == "true" ]]; then
   set +e
   REFRESH_ERR="$(statguard_exec_flagsmith api \
@@ -59,35 +58,27 @@ if [[ "${DO_REFRESH}" == "true" ]]; then
     -X POST 2>&1)"
   REFRESH_RC=$?
   set -e
-  if [[ ${REFRESH_RC} -eq 0 ]]; then
-    REFRESH_STATUS="refreshed"
-  elif [[ "${REFRESH_ERR}" == *"429"* || "${REFRESH_ERR}" == *"Too Many Requests"* || "${REFRESH_ERR}" == *"rate"* ]]; then
-    REFRESH_STATUS="rate_limited_cached_fallback"
-  else
+  if [[ ${REFRESH_RC} -ne 0 && "${REFRESH_ERR}" != *"429"* && "${REFRESH_ERR}" != *"Too Many Requests"* && "${REFRESH_ERR}" != *"rate"* ]]; then
     echo "Warning: results/refresh returned exit ${REFRESH_RC}; reading cached results." >&2
-    REFRESH_STATUS="fallback_cached"
   fi
 fi
 
 EXP_JQ='{
   id,
-  name,
   status,
-  feature,
-  rollout_decision,
-  rollout_variant,
-  metrics: [.metrics[]? | {id, metric, expected_direction}]
+  metrics: [.metrics[]? | {
+    id: (.metric.id? // .metric),
+    dir: (if (.expected_direction // "increase") == "not_increase" or (.expected_direction // "") == "down" or (.expected_direction // "") == "decrease" then "down" else "up" end)
+  }]
 }'
 
 RESULTS_JQ='{
-  as_of: .results.as_of,
-  is_final: .results.is_final,
-  srm_p_value: .results.payload.srm_p_value,
+  srm_p: .results.payload.srm_p_value,
   metrics: [
     .results.payload.metrics[]? | {
-      metric_id,
-      variants: ((.variants // {}) | with_entries(.value |= {n, sum})),
-      inference: (.inference // {})
+      id: .metric_id,
+      v: ((.variants // {}) | with_entries(.value |= [(.n // 0), (.sum // 0)])),
+      inf: ((.inference // {}) | with_entries(.value |= {lift, ci_low, ci_high, win_p: .chance_to_win}))
     }
   ]
 }'
@@ -100,14 +91,25 @@ RESULTS_JSON="$(statguard_exec_flagsmith api \
   "api/v1/environments/${ENV_KEY}/experiments/${EXP_ID}/results/" \
   --json --jq "${RESULTS_JQ}")"
 
-jq -n \
-  --arg mode "${STATGUARD_MODE}" \
-  --arg refresh_status "${REFRESH_STATUS}" \
-  --argjson experiment "${EXP_JSON}" \
-  --argjson results "${RESULTS_JSON}" \
-  '{
-    mode: $mode,
-    refresh_status: $refresh_status,
-    experiment: $experiment,
-    results: $results
-  }'
+jq -cn \
+  --argjson exp "${EXP_JSON}" \
+  --argjson res "${RESULTS_JSON}" \
+  'def r3: if . == null then null else ((. * 1000) | round / 1000) end;
+   ($exp.metrics | map({(.id | tostring): .dir}) | add // {}) as $dirs |
+   {
+     id: $exp.id,
+     status: $exp.status,
+     srm_p: ($res.srm_p | r3),
+     m: [
+       $res.metrics[]? | {
+         id: .id,
+         dir: ($dirs[(.id | tostring)] // "up"),
+         v: .v,
+         inf: (.inf | with_entries(.value |= {
+           lift: (.lift | r3),
+           ci: [(.ci_low | r3), (.ci_high | r3)],
+           win_p: (.win_p | r3)
+         }))
+       }
+     ]
+   }'

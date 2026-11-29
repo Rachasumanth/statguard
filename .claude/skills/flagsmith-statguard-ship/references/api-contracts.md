@@ -1,70 +1,53 @@
-# Flagsmith API & CLI v2+ Contracts (On-Demand Reference)
+# Flagsmith API, CLI v2+ & Script Reference (On-Demand)
 
-## 1. Dual-Mode Endpoints & Host-Scoped Auth
+## 1. Portability & Dual-Mode Defaults
 
-| Variable | Sandbox (`STATGUARD_MODE=sandbox`) | Cloud (`STATGUARD_MODE=cloud`) | Notes |
+The skill runs standalone using only `flagsmith` CLI v2+, `jq`, and Python 3.11+ stdlib (`app/` and `statguard` CLI are optional):
+- **Default mode**: `cloud` (`https://api.flagsmith.com`) unless `STATGUARD_MODE=sandbox` or `.env.sandbox` is present without `.env`.
+- **Optional `--app-dir PATH`**: Defaults to `<repo-root>/app` if present; if absent, `ship_and_clean.sh` completes the Flagsmith experiment, archives the flag, and cleanly skips app cleanup (`cleanup_status: "skipped_no_app_dir"`).
+
+| Variable | Cloud (`--mode cloud`) | Sandbox (`--mode sandbox`) | Notes |
 | :--- | :--- | :--- | :--- |
-| `FLAGSMITH_ADMIN_API_URL` | `http://127.0.0.1:8000` | `https://api.flagsmith.com` | Origin only (no `/api/v1`) for `flagsmith` CLI v2+ |
-| `FLAGSMITH_API_URL` (SDKs) | `http://127.0.0.1:8000/api/v1/` | `https://edge.api.flagsmith.com/api/v1/` | SDKs expect trailing `/api/v1/` |
-| `FLAGSMITH_EVENTS_URL` (SDKs) | `http://127.0.0.1:8000/api/` | `https://events.api.flagsmith.com/` | SDKs append `v1/events` |
-| `FLAGSMITH_API_KEY` | Unused by CLI on non-default host | `<org_api_token>` | Master API key (`{prefix}.{secret}`) for `https://api.flagsmith.com` |
-| `FLAGSMITH_API_KEY_<host>_<port>` | Master key (`{prefix}.{secret}`) | N/A | Required by CLI v2+ for Master API keys when host != `api.flagsmith.com` (`.`/`:` -> `_`, `-` -> `__`) |
-| `FLAGSMITH_ACCESS_TOKEN_<host>_<port>` | `fs_sandbox_admin_token` | N/A | Required by CLI v2+ for non-dotted/OAuth tokens (e.g. sandbox) when host != `api.flagsmith.com` |
+| `FLAGSMITH_ADMIN_API_URL` | `https://api.flagsmith.com` | `http://127.0.0.1:8000` | Origin only (no `/api/v1`) for `flagsmith` CLI v2+ |
+| `FLAGSMITH_ENVIRONMENT_KEY` | `<env_client_key>` | `fs_sandbox_client_key` | Also reads `FLAGSMITH_CLIENT_KEY`, `VITE_FLAGSMITH_ENV_KEY`, `flagsmith.json` |
+| `FLAGSMITH_API_KEY` | `<org_api_token>` | Unused on non-default host | Master API key (`{prefix}.{secret}`) for Cloud |
+| `FLAGSMITH_API_KEY_<host>_<port>` | N/A | Master key (`{prefix}.{secret}`) | Host-scoped key when host != `api.flagsmith.com` (`.`/`:` -> `_`, `-` -> `__`) |
+| `FLAGSMITH_ACCESS_TOKEN_<host>_<port>` | N/A | `fs_sandbox_admin_token` | Host-scoped access token when token has no `.` |
 
-## 2. Token-Efficient `flagsmith api` Calls
+## 2. Script Flags & Exit Codes
 
-Always pass `--json --jq '<filter>'` so timeseries arrays and verbose metadata stay out of agent context.
+- `scripts/check_experiment.sh [--experiment-id ID] [--env-key KEY] [--mode cloud|sandbox] [--repo-root PATH] [--refresh]`
+  - Emits compact single-line JSON: `{id, status, srm_p, m:[{id, dir, v:{var:[exposures,conversions]}, inf:{var:{lift, ci:[lo,hi], win_p}}}]}`.
+- `scripts/evaluate_gate.sh [--experiment-id ID] [--env-key KEY] [--mode cloud|sandbox] [--repo-root PATH] [--no-refresh] [--json]`
+  - Fetches & strips Flagsmith payloads via `flagsmith api ... --json --jq` and evaluates Gates 1–4 in Python stdlib.
+  - Exit codes: `0` (`SHIP_READY`), `2` (`BLOCKED_*`), `1` (error).
+- `scripts/ship_and_clean.sh [--experiment-id ID] [--repo-root PATH] [--app-dir PATH] [--env-key KEY] [--mode cloud|sandbox] [--flag NAME] [--scan-only] [--no-refresh] [--skip-pr] [--dry-run] [--confirm-approve APPROVE] [--base-branch main] [--json]`
+  - Exit codes: `0` (shipped or `--dry-run`), `2` (gate blocked — cannot be bypassed), `3` (aborted without exact `APPROVE`), `1` (error).
 
-### Environment & Project Lookup
+## 3. Official Flagsmith CLI `--json --jq` Calls Used
+
 ```bash
-flagsmith api "api/v1/environments/${FLAGSMITH_ENVIRONMENT_KEY}/" \
-  --api-url "${FLAGSMITH_ADMIN_API_URL}" \
-  --json --jq '{id, name, api_key, project}'
+# 1. Environment project lookup
+flagsmith api "api/v1/environments/${ENV_KEY}/" --json --jq '{project: (.project.id? // .project)}'
+
+# 2. Experiment metadata & metric directions
+flagsmith api "api/v1/environments/${ENV_KEY}/experiments/${EXP_ID}/" \
+  --json --jq '{id, status, feature: (.feature.id? // .feature), rollout_variant, metrics: [.metrics[]? | {metric, expected_direction}]}'
+
+# 3. Results refresh (5-minute rate limit; 429 falls back cleanly to cached results)
+flagsmith api "api/v1/environments/${ENV_KEY}/experiments/${EXP_ID}/results/refresh/" -X POST
+
+# 4. Stripped Bayesian results
+flagsmith api "api/v1/environments/${ENV_KEY}/experiments/${EXP_ID}/results/" \
+  --json --jq '{srm_p_value: .results.payload.srm_p_value, metrics: [.results.payload.metrics[]? | {metric_id, variants: ((.variants // {}) | with_entries(.value |= {n, sum})), inference: ((.inference // {}) | with_entries(.value |= {lift, ci_low, ci_high, chance_to_win}))}]}'
+
+# 5. Complete winning variant & archive retired flag (only after gate pass + human APPROVE)
+flagsmith api "api/v1/environments/${ENV_KEY}/experiments/${EXP_ID}/complete/" \
+  -X POST --input - --json --jq '{id,status,rollout_decision,rollout_variant}'
+
+flagsmith feature update "${FEATURE_NAME}" --archive -p "${PROJECT_ID}" --yes --json --jq '{id,name,is_archived}'
 ```
 
-### Experiment Metadata
-```bash
-flagsmith api "api/v1/environments/${FLAGSMITH_ENVIRONMENT_KEY}/experiments/${EXP_ID}/" \
-  --api-url "${FLAGSMITH_ADMIN_API_URL}" \
-  --json --jq '{id, name, status, feature, rollout_decision, rollout_variant, metrics: [.metrics[] | {id, metric, expected_direction}]}'
-```
-
-### Refresh Results (5-Minute Rate Limit)
-```bash
-flagsmith api "api/v1/environments/${FLAGSMITH_ENVIRONMENT_KEY}/experiments/${EXP_ID}/results/refresh/" \
-  -X POST --api-url "${FLAGSMITH_ADMIN_API_URL}" --no-input
-```
-- Returns `202 Accepted` or `429 Too Many Requests` (`Retry-After`). Treat `429` as non-fatal and read cached `results/`.
-
-### Projected Results Payload
-```bash
-flagsmith api "api/v1/environments/${FLAGSMITH_ENVIRONMENT_KEY}/experiments/${EXP_ID}/results/" \
-  --api-url "${FLAGSMITH_ADMIN_API_URL}" --no-input --json --jq '{
-    as_of: .results.as_of,
-    is_final: .results.is_final,
-    srm_p_value: .results.payload.srm_p_value,
-    metrics: [
-      .results.payload.metrics[] | {
-        metric_id,
-        variants: (.variants | with_entries(.value |= {n, sum})),
-        inference
-      }
-    ]
-  }'
-```
-
-### Complete Experiment & Archive Flag
-```bash
-flagsmith api "api/v1/environments/${FLAGSMITH_ENVIRONMENT_KEY}/experiments/${EXP_ID}/complete/" \
-  -X POST --api-url "${FLAGSMITH_ADMIN_API_URL}" --no-input \
-  --input - <<< '{"rollout_decision":"variant","rollout_variant":21}'
-
-flagsmith feature update workspace_onboarding_mode --archive --api-url "${FLAGSMITH_ADMIN_API_URL}" --no-input
-```
-
-## 3. Multivariate Creation & MCP Guardrails
-
-- **Never** pass `--variants` during `flagsmith feature create`; it omits `key` and breaks `$flag_exposure` attribution.
-  1. `flagsmith feature create workspace_onboarding_mode --value blank_canvas --enabled`
-  2. `flagsmith feature variant add workspace_onboarding_mode --value preloaded_starter --key preloaded_starter --weight 0`
-- **Never** use Flagsmith MCP to run/start experiments; use `POST /api/v1/environments/{env_key}/experiments/{id}/start/`.
+### Multivariate Creation Guardrails
+- **Never** pass `--variants` during `flagsmith feature create`; it omits `key` and breaks `$flag_exposure` attribution. Add variants explicitly with `--key <key>`.
+- **Never** use Flagsmith MCP to start experiments; use `POST /api/v1/environments/{env_key}/experiments/{id}/start/`.

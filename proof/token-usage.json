@@ -19,13 +19,20 @@
     "total_bytes": 5471
   },
   "skill_assisted_flagsmith_statguard_ship": {
-    "skill_md_tokens": 1636,
-    "projected_check_tokens": 594,
-    "projected_eval_tokens": 377,
-    "payload_only_tokens": 971,
-    "payload_only_bytes": 3164,
-    "total_with_skill_md_tokens": 2607
+    "skill_md_tokens": 294,
+    "projected_check_tokens": 131,
+    "projected_eval_tokens": 153,
+    "projected_ship_dry_run_tokens": 54,
+    "payload_only_tokens": 284,
+    "payload_only_bytes": 844,
+    "full_cycle_payload_tokens": 338,
+    "full_cycle_payload_bytes": 1061,
+    "total_with_skill_md_tokens": 578,
+    "total_full_cycle_tokens": 632
   },
-  "payload_token_reduction_pct": 36.2,
-  "tokens_saved_payload_only": 551
+  "payload_token_reduction_pct": 81.34,
+  "full_cycle_payload_reduction_pct": 77.79,
+  "total_context_reduction_pct": 58.48,
+  "tokens_saved_payload_only": 1238,
+  "tokens_saved_full_cycle_with_skill": 890
 }

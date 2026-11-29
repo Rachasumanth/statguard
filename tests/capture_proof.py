@@ -170,46 +170,97 @@ def _measure_token_efficiency(base_url: str, exp_id: int, env: dict[str, str]) -
     unassisted_total_tokens = sum(raw_tokens_breakdown.values())
     unassisted_total_bytes = sum(raw_bytes_breakdown.values())
 
-    # Skill-assisted workflow: SKILL.md + compact --jq / statguard outputs
+    # Skill-assisted workflow: SKILL.md + compact --json --jq script outputs
     skill_md = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
     skill_md_tokens = len(enc.encode(skill_md))
 
-    # Projected summary equivalent to flagsmith api ... --jq + statguard evaluate --json
     check_script = SKILL_DIR / "scripts" / "check_experiment.sh"
-    if check_script.is_file():
-        chk_res = _run_cmd(
-            [
-                str(check_script),
-                "--experiment-id",
-                str(exp_id),
-                "--env-key",
-                SANDBOX_CLIENT_KEY,
-                "--mode",
-                "sandbox",
-                "--repo-root",
-                str(REPO_ROOT),
-            ],
-            env=env,
-        )
-        projected_check = redact_text(chk_res.stdout if chk_res.returncode == 0 else "{}", REPO_ROOT)
-    else:
-        projected_check = "{}"
+    eval_script = SKILL_DIR / "scripts" / "evaluate_gate.sh"
+    ship_script = SKILL_DIR / "scripts" / "ship_and_clean.sh"
 
-    eval_res = _run_cmd(
-        [*statguard_cmd_prefix(), "evaluate", "--experiment-id", str(exp_id), "--env-key", SANDBOX_CLIENT_KEY, "--no-refresh", "--json"],
+    chk_res = _run_cmd(
+        [
+            str(check_script),
+            "--experiment-id",
+            str(exp_id),
+            "--env-key",
+            SANDBOX_CLIENT_KEY,
+            "--mode",
+            "sandbox",
+            "--repo-root",
+            str(REPO_ROOT),
+        ],
         env=env,
     )
-    projected_eval = redact_text(eval_res.stdout, REPO_ROOT)
+    if chk_res.returncode != 0:
+        raise RuntimeError(f"check_experiment.sh failed ({chk_res.returncode}): {chk_res.stdout}\n{chk_res.stderr}")
+    projected_check = redact_text(chk_res.stdout.strip(), REPO_ROOT)
 
-    assisted_payload_tokens = len(enc.encode(projected_check)) + len(enc.encode(projected_eval))
+    eval_res = _run_cmd(
+        [
+            str(eval_script),
+            "--experiment-id",
+            str(exp_id),
+            "--env-key",
+            SANDBOX_CLIENT_KEY,
+            "--mode",
+            "sandbox",
+            "--repo-root",
+            str(REPO_ROOT),
+            "--no-refresh",
+            "--json",
+        ],
+        env=env,
+    )
+    if eval_res.returncode not in (0, 2):
+        raise RuntimeError(f"evaluate_gate.sh failed ({eval_res.returncode}): {eval_res.stdout}\n{eval_res.stderr}")
+    projected_eval = redact_text(eval_res.stdout.strip(), REPO_ROOT)
+
+    ship_dry_res = _run_cmd(
+        [
+            str(ship_script),
+            "--experiment-id",
+            str(exp_id),
+            "--env-key",
+            SANDBOX_CLIENT_KEY,
+            "--mode",
+            "sandbox",
+            "--repo-root",
+            str(REPO_ROOT),
+            "--no-refresh",
+            "--dry-run",
+            "--json",
+        ],
+        env=env,
+    )
+    if ship_dry_res.returncode not in (0, 2):
+        raise RuntimeError(f"ship_and_clean.sh --dry-run failed ({ship_dry_res.returncode}): {ship_dry_res.stdout}\n{ship_dry_res.stderr}")
+    projected_ship_dry = redact_text(ship_dry_res.stdout.strip(), REPO_ROOT)
+
+    check_tokens = len(enc.encode(projected_check))
+    eval_tokens = len(enc.encode(projected_eval))
+    ship_dry_tokens = len(enc.encode(projected_ship_dry))
+
+    assisted_payload_tokens = check_tokens + eval_tokens
     assisted_payload_bytes = len(projected_check.encode("utf-8")) + len(projected_eval.encode("utf-8"))
+    full_cycle_payload_tokens = assisted_payload_tokens + ship_dry_tokens
+    full_cycle_payload_bytes = assisted_payload_bytes + len(projected_ship_dry.encode("utf-8"))
 
     # Compare data-plane context tokens AND total workflow context tokens (including SKILL.md)
     payload_reduction_pct = round(
         (1.0 - (assisted_payload_tokens / max(1, unassisted_total_tokens))) * 100.0,
         2,
     )
+    full_cycle_payload_reduction_pct = round(
+        (1.0 - (full_cycle_payload_tokens / max(1, unassisted_total_tokens))) * 100.0,
+        2,
+    )
     total_assisted_with_skill = skill_md_tokens + assisted_payload_tokens
+    total_full_cycle_tokens = skill_md_tokens + full_cycle_payload_tokens
+    total_context_reduction_pct = round(
+        (1.0 - (total_full_cycle_tokens / max(1, unassisted_total_tokens))) * 100.0,
+        2,
+    )
 
     report: dict[str, object] = {
         "tokenizer": "cl100k_base",
@@ -221,26 +272,40 @@ def _measure_token_efficiency(base_url: str, exp_id: int, env: dict[str, str]) -
         },
         "skill_assisted_flagsmith_statguard_ship": {
             "skill_md_tokens": skill_md_tokens,
-            "projected_check_tokens": len(enc.encode(projected_check)),
-            "projected_eval_tokens": len(enc.encode(projected_eval)),
+            "projected_check_tokens": check_tokens,
+            "projected_eval_tokens": eval_tokens,
+            "projected_ship_dry_run_tokens": ship_dry_tokens,
             "payload_only_tokens": assisted_payload_tokens,
             "payload_only_bytes": assisted_payload_bytes,
+            "full_cycle_payload_tokens": full_cycle_payload_tokens,
+            "full_cycle_payload_bytes": full_cycle_payload_bytes,
             "total_with_skill_md_tokens": total_assisted_with_skill,
+            "total_full_cycle_tokens": total_full_cycle_tokens,
         },
         "payload_token_reduction_pct": payload_reduction_pct,
+        "full_cycle_payload_reduction_pct": full_cycle_payload_reduction_pct,
+        "total_context_reduction_pct": total_context_reduction_pct,
         "tokens_saved_payload_only": unassisted_total_tokens - assisted_payload_tokens,
+        "tokens_saved_full_cycle_with_skill": unassisted_total_tokens - total_full_cycle_tokens,
     }
 
     md = (
         "# Track 04 Token-Efficiency Measurement (`cl100k_base`)\n\n"
         "Measured against live Sandbox API payloads using `tiktoken` (`cl100k_base`).\n\n"
         "## Comparison Summary\n\n"
-        "| Workflow | Payload Tokens | Skill Instruction Tokens | Total Context Tokens | Payload Bytes |\n"
+        "| Workflow | Payload Tokens | Skill Instruction Tokens (`SKILL.md`) | Total Context Tokens | Payload Bytes |\n"
         "| :--- | ---: | ---: | ---: | ---: |\n"
         f"| Unassisted Multi-Endpoint Raw Flagsmith JSON | {unassisted_total_tokens} | 0 | {unassisted_total_tokens} | {unassisted_total_bytes} |\n"
-        f"| `flagsmith-statguard-ship` (`--json --jq` + `statguard`) | {assisted_payload_tokens} | {skill_md_tokens} | {total_assisted_with_skill} | {assisted_payload_bytes} |\n\n"
-        f"- **Data Payload Token Reduction**: **{payload_reduction_pct}%** "
-        f"({unassisted_total_tokens} -> {assisted_payload_tokens} tokens; saved {unassisted_total_tokens - assisted_payload_tokens} tokens per evaluation cycle)\n"
+        f"| `flagsmith-statguard-ship` (inspect + gate) | {assisted_payload_tokens} | {skill_md_tokens} | {total_assisted_with_skill} | {assisted_payload_bytes} |\n"
+        f"| `flagsmith-statguard-ship` (full cycle w/ `ship --dry-run`) | {full_cycle_payload_tokens} | {skill_md_tokens} | {total_full_cycle_tokens} | {full_cycle_payload_bytes} |\n\n"
+        "## Itemized Token Breakdown (`cl100k_base`)\n\n"
+        f"- `SKILL.md` (input instructions): **{skill_md_tokens}** tokens\n"
+        f"- `check_experiment.sh` (output): **{check_tokens}** tokens\n"
+        f"- `evaluate_gate.sh --json` (output): **{eval_tokens}** tokens\n"
+        f"- `ship_and_clean.sh --dry-run --json` (output): **{ship_dry_tokens}** tokens\n"
+        f"- **Full-Cycle Total (Instructions + All 3 Script Outputs)**: **{total_full_cycle_tokens}** tokens "
+        f"(vs **{unassisted_total_tokens}** unassisted raw endpoints; **{total_context_reduction_pct}%** total context reduction, "
+        f"**{payload_reduction_pct}%** inspect+gate payload reduction)\n"
         "- **Per-Endpoint Raw Token Breakdown**:\n"
         + "\n".join(f"  - `{ep}`: {tok} tokens ({raw_bytes_breakdown[ep]} bytes)" for ep, tok in raw_tokens_breakdown.items())
         + "\n"
