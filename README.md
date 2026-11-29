@@ -2,6 +2,7 @@
 
 [![Live Demo](https://img.shields.io/badge/Live_Demo-CloudFront_HTTPS-10b981?style=for-the-badge)](https://d36avlyfr4clp4.cloudfront.net/)
 [![Preview Treatment](https://img.shields.io/badge/Preview-preloaded__starter-3b82f6?style=for-the-badge)](https://d36avlyfr4clp4.cloudfront.net/?variant=preloaded_starter)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](LICENSE)
 
 > **Live Public Demo (`AWS S3 + CloudFront OAC` -> Flagsmith Cloud):** **[https://d36avlyfr4clp4.cloudfront.net/](https://d36avlyfr4clp4.cloudfront.net/)**
 > - **Instant variant previews (non-tracking):** [`?variant=preloaded_starter`](https://d36avlyfr4clp4.cloudfront.net/?variant=preloaded_starter) · [`?variant=blank_canvas`](https://d36avlyfr4clp4.cloudfront.net/?variant=blank_canvas) (click **Live Flagsmith** in `TelemetryHUD` or **New Visitor ID** to test live Flagsmith Cloud 50/50 bucketing and `$flag_exposure` / `first_run_completed` flushing).
@@ -213,3 +214,9 @@ Measured across the exact **6 Flagsmith endpoints** queried by the skill (`/envi
 - **`gojq` bare-array crash & CLI stderr**: Skill `--jq` filters normalize objects/arrays via `(if type == "object" then (.results // []) else . end)`, and `ship_and_clean.sh` isolates CLI stderr (`✓ Updated feature ...`) with feature readback verification (`is_archived == true`).
 - **Host-scoped CLI v2+ & non-dotted OSS `Api-Key`**: Exports `FLAGSMITH_API_KEY_<host>_<port>` / `FLAGSMITH_ACCESS_TOKEN_<host>_<port>` when `FLAGSMITH_ADMIN_API_URL` is non-default, and routes non-dotted OSS `Api-Key` tokens via `FLAGSMITH_AUTH_SCHEME` without `401 Bearer` mismatches.
 - **5-minute `results/refresh/` throttle & event flushing**: Handles HTTP `429` (`Retry-After`) gracefully and calls `flushEvents()` immediately on actions and `beforeunload`/`pagehide`.
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).

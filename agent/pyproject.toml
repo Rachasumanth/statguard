@@ -5,6 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "statguard-agent"
 version = "0.1.0"
+license = "MIT"
 description = "StatGuard Bayesian release gatekeeper, human approval gate, and dead-code janitor for Flagsmith experiments"
 requires-python = ">=3.11"
 dependencies = [

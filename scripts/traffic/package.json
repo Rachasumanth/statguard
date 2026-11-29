@@ -1,6 +1,7 @@
 {
   "name": "statguard-traffic-sim",
   "version": "1.0.0",
+  "license": "MIT",
   "description": "Deterministic Flagsmith experiment traffic simulator for StatGuard — API Contract Bench",
   "private": true,
   "type": "module",
