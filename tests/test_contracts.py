@@ -88,30 +88,38 @@ def test_secret_redactor_strips_tokens_and_headers() -> None:
     fake_server = "ser." + "liveSecretToken123456"
     fake_api_key = "zLTQ" + "cpcoLiveOrgSecretValue987"
     fake_client_key = "fakeLiveClientKey123456"
+    fake_elevenlabs = "sk_" + "0123456789abcdef0123456789abcdef01234567"
     sample = (
         f"Authorization: Api-Key {fake_api_key}\n"
+        f"xi-api-key: {fake_elevenlabs}\n"
         f"FLAGSMITH_API_KEY={fake_api_key}\n"
+        f"ELEVENLABS_API_KEY={fake_elevenlabs}\n"
         f"FLAGSMITH_SERVER_KEY={fake_server}\n"
         f"VITE_FLAGSMITH_ENV_KEY={fake_client_key}\n"
         f"OTHER_KEY={fake_server}\n"
+        f"RAW_ELEVEN={fake_elevenlabs}\n"
         "SAFE=fs_sandbox_client_key\n"
     )
     redacted = redact_text(sample, repo_root=REPO_ROOT)
     assert fake_server not in redacted
     assert fake_api_key not in redacted
     assert fake_client_key not in redacted
+    assert fake_elevenlabs not in redacted
     assert "Authorization: Api-Key <REDACTED>" in redacted
+    assert "xi-api-key: <REDACTED>" in redacted
     assert "FLAGSMITH_API_KEY=<REDACTED>" in redacted
+    assert "ELEVENLABS_API_KEY=<REDACTED>" in redacted
     assert "FLAGSMITH_SERVER_KEY=<REDACTED>" in redacted
     assert "VITE_FLAGSMITH_ENV_KEY=<REDACTED>" in redacted
     assert "OTHER_KEY=ser.<REDACTED>" in redacted
+    assert "RAW_ELEVEN=sk_<REDACTED>" in redacted
     assert "SAFE=fs_sandbox_client_key" in redacted
 
     findings_clean = scan_text_for_secrets(redacted, "memory://redacted", strict_proof_mode=True)
     assert findings_clean == []
 
     findings_dirty = scan_text_for_secrets(sample, "memory://dirty", strict_proof_mode=True)
-    assert len(findings_dirty) >= 4
+    assert len(findings_dirty) >= 6
 
 
 def test_git_security_and_working_tree_clean_of_secrets() -> None:
@@ -159,7 +167,7 @@ def test_git_security_and_working_tree_clean_of_secrets() -> None:
             continue
         if path.name.startswith(".env") and path.name != ".env.example":
             continue
-        if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2"}:
+        if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2", ".mp4"}:
             continue
         rel = path.relative_to(REPO_ROOT).as_posix()
         is_proof = rel.startswith("proof/")
@@ -203,6 +211,8 @@ def test_package_manifests_and_marker_contracts() -> None:
     assert "@statguard-flag-variant: blank_canvas" in app_src
     assert "@statguard-flag-select-end: workspace_onboarding_mode" in app_src
     assert "flagsmith-status-footer" in app_src
+    assert "flagsmith-telemetry-hud" in app_src
+    assert "PREVIEW OVERRIDE (non-tracking)" in app_src
 
     traffic_pkg = json.loads((TRAFFIC_DIR / "package.json").read_text(encoding="utf-8"))
     traffic_deps = traffic_pkg.get("dependencies", {})
@@ -250,12 +260,12 @@ def test_sandbox_bayesian_stats_parity(ensure_sandbox_importable: None) -> None:
     c_few_conv = sb_stats.VariantStats(n=60, sum=4.0, sum_squares=4.0)
     assert sb_stats.infer_treatment(aggregation="occurrence", direction="up", control=c_few_conv, treatment=t_ok) is None
 
-    # Mirage case parity check (both compare_to_control and infer_treatment)
-    c_mirage = sb_stats.VariantStats(n=247, sum=75.0, sum_squares=75.0)
-    t_mirage = sb_stats.VariantStats(n=255, sum=89.0, sum_squares=89.0)
+    # Canonical mirage case parity check (259/81 vs 243/85 -> 79.7% win prob, 95% CI crosses 0)
+    c_mirage = sb_stats.VariantStats(n=259, sum=81.0, sum_squares=81.0)
+    t_mirage = sb_stats.VariantStats(n=243, sum=85.0, sum_squares=85.0)
     direct_mirage = sb_stats.compare_to_control(c_mirage, t_mirage)
     got_mirage = sb_stats.infer_treatment(aggregation="occurrence", direction="up", control=c_mirage, treatment=t_mirage)
-    ref_mirage = _reference_compare_to_control(247, 75.0, 75.0, 255, 89.0, 89.0, direction="up")
+    ref_mirage = _reference_compare_to_control(259, 81.0, 81.0, 243, 85.0, 85.0, direction="up")
     assert direct_mirage is not None and got_mirage is not None and ref_mirage is not None
     assert math.isclose(direct_mirage.lift, ref_mirage["lift"], rel_tol=1e-9, abs_tol=1e-9)
     assert math.isclose(got_mirage.lift, ref_mirage["lift"], rel_tol=1e-9, abs_tol=1e-9)
@@ -263,7 +273,7 @@ def test_sandbox_bayesian_stats_parity(ensure_sandbox_importable: None) -> None:
     assert math.isclose(got_mirage.ci_high, ref_mirage["ci_high"], rel_tol=1e-9, abs_tol=1e-9)
     assert math.isclose(got_mirage.chance_to_win, ref_mirage["chance_to_win"], rel_tol=1e-9, abs_tol=1e-9)
     assert got_mirage.ci_low < 0 < got_mirage.ci_high
-    assert 0.80 < got_mirage.chance_to_win < 0.90
+    assert 0.78 < got_mirage.chance_to_win < 0.82
 
     # Guardrail direction="down" parity check
     c_guard = sb_stats.VariantStats(n=400, sum=32.0, sum_squares=32.0)
@@ -454,3 +464,56 @@ def test_sandbox_refresh_rate_limit_429() -> None:
         assert "Retry-After" in r2.headers
     finally:
         stop_process(proc)
+
+
+def test_oss_compose_ci_and_provisioner_contracts(tmp_path: Path) -> None:
+    compose = (REPO_ROOT / "deploy" / "docker-compose.oss.yml").read_text(encoding="utf-8")
+    assert "flagsmith/flagsmith:2.295.2" in compose
+    assert "postgres:15-alpine" in compose
+    assert "EXPERIMENTATION_ENABLED" in compose
+    assert "USE_POSTGRES_FOR_ANALYTICS" in compose
+    assert "healthcheck:" in compose
+
+    ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "pull_request" in ci_yml
+    assert "tests/test_contracts.py" in ci_yml
+    assert "skills-ref" in ci_yml
+
+    gate_yml = (REPO_ROOT / ".github" / "workflows" / "statguard-gate.example.yml").read_text(encoding="utf-8")
+    assert "has_config" in gate_yml
+    assert "IS_FORK_PR" in gate_yml
+
+    # Verify provision_flagsmith mode precedence and non-dotted OSS Api-Key handling
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "provision_flagsmith",
+        REPO_ROOT / "scripts" / "setup" / "provision_flagsmith.py",
+    )
+    assert spec is not None and spec.loader is not None
+    pf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pf)
+
+    (tmp_path / ".env").write_text("STATGUARD_MODE=cloud\nFLAGSMITH_API_KEY=abc.def\n", encoding="utf-8")
+    (tmp_path / ".env.sandbox").write_text("STATGUARD_MODE=sandbox\n", encoding="utf-8")
+    mode, env_path = pf.resolve_mode_and_env_file(None, None, repo_root=tmp_path)
+    assert mode == "cloud" and env_path == tmp_path / ".env"
+
+    assert pf.resolve_auth_header_scheme("oss_nondot_key", auth_scheme="auto", source_var="FLAGSMITH_API_KEY", mode="oss") == "Api-Key"
+    cli_client = pf.FlagsmithCLIClient(
+        flagsmith_bin="/bin/true",
+        admin_url="http://127.0.0.1:8000",
+        env_key="env1",
+        api_key="oss_nondot_key",
+        auth_scheme="auto",
+        mode="oss",
+    )
+    assert cli_client.http_scheme == "Api-Key"
+    assert cli_client.force_direct_http is True
+
+    # Ensure record_demo.py and proof/demo/subtitles.srt have no drifted v1 mirage, stale token, or old brand literals
+    record_demo_src = (REPO_ROOT / "tests" / "record_demo.py").read_text(encoding="utf-8")
+    subtitles_src = (PROOF_DIR / "demo" / "subtitles.srt").read_text(encoding="utf-8")
+    for stale in ("84% chance to win", "[-14.1%, +44.0%]", "+14.9% lift", "971 payload tokens", "971 tokens", "36.2%", "Workspace Sandbox"):
+        assert stale not in record_demo_src, f"Drifted literal found in tests/record_demo.py: {stale}"
+        assert stale not in subtitles_src, f"Drifted literal found in proof/demo/subtitles.srt: {stale}"

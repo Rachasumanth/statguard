@@ -1,4 +1,15 @@
-"""Dead-Code Janitor for deterministic Flagsmith flag retirement and verification."""
+"""Dead-Code Janitor for deterministic Flagsmith flag retirement and verification.
+
+WHY deterministic markers instead of freeform LLM code edits:
+- Retiring an experiment flag touches imports, runtime hooks, JSX branches, and
+  experiment-only test files. Freeform LLM edits risk leaving stray references or breaking
+  TypeScript (`noUnusedLocals`).
+- Janitor parses explicit `@statguard-flag-select-start` / `@statguard-flag-variant` /
+  `@statguard-flag-only-for` / `@statguard-flag-only-during-experiment` markers across any
+  `--app-dir` (e.g. `app/`, `packages/web/`, `.`), generates a POSIX `a/<app_rel>/` diff,
+  verifies `rg <flag> == 0` hits + `npm run build && npm test`, and stages only planned files
+  so `.statguard/` snapshots or secrets are never swept into the PR commit.
+"""
 
 from __future__ import annotations
 
@@ -24,6 +35,7 @@ IGNORED_DIRS = frozenset(
         "__pycache__",
         "coverage",
         ".pytest_cache",
+        ".statguard",
     }
 )
 
@@ -70,6 +82,8 @@ ONLY_DURING_EXPERIMENT_RE = re.compile(
 
 _LINE_COMMENT_RE = re.compile(r"^(\s*)// ?(.*)$")
 _JSX_LINE_COMMENT_RE = re.compile(r"^(\s*)\{/\* ?(.*?) ?\*/\}\s*$")
+_STANDALONE_COMMENT_RE = re.compile(r"^\s*(?://|/\*|\*|\*/|\{/\*|\*/\}|#)")
+_HEADER_MARKER_MAX_LINES = 15
 
 
 class JanitorError(Exception):
@@ -90,7 +104,9 @@ def _iter_source_files(root: Path) -> list[Path]:
 
 
 def _read_lines_preserving_newlines(path: Path) -> tuple[list[str], str, bool]:
-    raw = path.read_text(encoding="utf-8")
+    # Open with newline="" so Python's universal-newline reader doesn't normalize CRLF before detection.
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        raw = handle.read()
     newline = "\r\n" if "\r\n" in raw else "\n"
     trailing_newline = raw.endswith("\n") or raw.endswith("\r\n")
     lines = raw.splitlines()
@@ -136,10 +152,12 @@ def _unwrap_variant_lines(lines: list[str]) -> list[str]:
                 unwrapped_jsx.append(f"{indent}{rest}" if rest else "")
         return unwrapped_jsx
 
-    if len(non_blank) >= 2 and non_blank[0].strip() == "{/*" and non_blank[-1].strip() == "*/}":
-        first_idx = lines.index(non_blank[0])
-        last_idx = len(lines) - 1 - lines[::-1].index(non_blank[-1])
-        return lines[first_idx + 1 : last_idx]
+    if len(non_blank) >= 2 and non_blank[0].strip() in ("{/*", "/*"):
+        expected_close = "*/}" if non_blank[0].strip() == "{/*" else "*/"
+        if non_blank[-1].strip() == expected_close:
+            first_idx = lines.index(non_blank[0])
+            last_idx = len(lines) - 1 - lines[::-1].index(non_blank[-1])
+            return lines[first_idx + 1 : last_idx]
 
     return list(lines)
 
@@ -209,7 +227,7 @@ def _transform_select_blocks(
 
             if current_variant is not None:
                 current_buf.append(line)
-            elif line.strip():
+            elif line.strip() and not _STANDALONE_COMMENT_RE.match(line):
                 raise JanitorError(
                     f"Unexpected code outside @statguard-flag-variant inside select block in {file_label}:{i + 1}"
                 )
@@ -245,9 +263,22 @@ def _rg_search(pattern: str, search_dir: Path) -> list[dict[str, Any]]:
             "--glob",
             "!build/**",
             "--glob",
+            "!.vite/**",
+            "--glob",
             "!.git/**",
             "--glob",
             "!.venv/**",
+            "--glob",
+            "!venv/**",
+            "--glob",
+            "!__pycache__/**",
+            "--glob",
+            "!coverage/**",
+            "--glob",
+            "!.pytest_cache/**",
+            "--glob",
+            "!.statguard/**",
+            "--",
             pattern,
             str(search_dir),
         ]
@@ -313,7 +344,7 @@ def scan_dead_code(
             m_var = VARIANT_START_RE.match(line)
             if m_var and m_var.group(1) != "active":
                 discovered_variants.add(m_var.group(1))
-            if idx <= 3:
+            if idx <= _HEADER_MARKER_MAX_LINES:
                 m_only = ONLY_FOR_RE.match(line)
                 if m_only:
                     candidate_only_for.append(
@@ -347,17 +378,43 @@ def scan_dead_code(
     )
 
 
+def resolve_repo_rel_app(app_dir: Path, repo_root: Path | None = None) -> str:
+    """Resolve `app_dir` relative to `repo_root` (or nearest `.git` root) as a POSIX path."""
+    app_resolved = app_dir.resolve()
+    if repo_root is not None:
+        root_resolved = repo_root.resolve()
+        if app_resolved == root_resolved:
+            return "."
+        try:
+            return app_resolved.relative_to(root_resolved).as_posix()
+        except ValueError as exc:
+            raise JanitorError(
+                f"App directory '{app_resolved}' is outside repository root '{root_resolved}'."
+            ) from exc
+
+    for candidate in (app_resolved, *app_resolved.parents):
+        if (candidate / ".git").exists():
+            if app_resolved == candidate:
+                return "."
+            return app_resolved.relative_to(candidate).as_posix()
+
+    return app_resolved.name or "."
+
+
 def plan_dead_code_cleanup(
     app_dir: Path,
     flag_name: str,
     winning_variant: str,
     *,
     known_variants: set[str] | None = None,
+    repo_root: Path | None = None,
 ) -> JanitorPlan:
     """Compute dead-code removal changes and unified diff preview without mutating disk."""
     resolved_app = app_dir.resolve()
     if not resolved_app.is_dir():
         raise JanitorError(f"App directory not found: {app_dir}")
+    app_rel = resolve_repo_rel_app(resolved_app, repo_root=repo_root)
+    diff_prefix = "" if app_rel == "." else f"{app_rel}/"
 
     discovered_variants: set[str] = set(known_variants or set())
     discovered_variants.add(winning_variant)
@@ -389,7 +446,8 @@ def plan_dead_code_cleanup(
 
     for fpath in _iter_source_files(resolved_app):
         try:
-            orig_text = fpath.read_text(encoding="utf-8")
+            with fpath.open("r", encoding="utf-8", newline="") as handle:
+                orig_text = handle.read()
         except UnicodeDecodeError:
             continue
         rel = str(fpath.relative_to(resolved_app))
@@ -399,7 +457,7 @@ def plan_dead_code_cleanup(
         delete_file = False
         strip_header_idx: int | None = None
 
-        for idx in range(min(3, len(lines))):
+        for idx in range(min(_HEADER_MARKER_MAX_LINES, len(lines))):
             m_exp = ONLY_DURING_EXPERIMENT_RE.match(lines[idx])
             if m_exp and m_exp.group(1) == flag_name:
                 delete_file = True
@@ -420,7 +478,7 @@ def plan_dead_code_cleanup(
                 difflib.unified_diff(
                     orig_text.splitlines(keepends=True),
                     [],
-                    fromfile=f"a/app/{rel}",
+                    fromfile=f"a/{diff_prefix}{rel}",
                     tofile="/dev/null",
                 )
             )
@@ -449,8 +507,8 @@ def plan_dead_code_cleanup(
                 difflib.unified_diff(
                     orig_text.splitlines(keepends=True),
                     new_text.splitlines(keepends=True),
-                    fromfile=f"a/app/{rel}",
-                    tofile=f"b/app/{rel}",
+                    fromfile=f"a/{diff_prefix}{rel}",
+                    tofile=f"b/{diff_prefix}{rel}",
                 )
             )
 
@@ -461,6 +519,7 @@ def plan_dead_code_cleanup(
         modified_files=modified_files,
         deleted_files=sorted(deleted_files),
         diff_preview="".join(diff_chunks),
+        repo_rel_app=app_rel,
     )
 
 
@@ -497,7 +556,8 @@ def apply_dead_code_cleanup(plan: JanitorPlan) -> int:
 
     for rel, new_content in plan.modified_files.items():
         target = app_dir / rel
-        target.write_text(new_content, encoding="utf-8")
+        with target.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(new_content)
 
     for rel in plan.deleted_files:
         target = app_dir / rel
@@ -526,28 +586,36 @@ def run_app_build_and_tests(app_dir: Path) -> tuple[bool, bool]:
     env = dict(os.environ)
     env["CI"] = "true"
 
-    build_proc = subprocess.run(
-        [npm_bin, "run", "build"],
-        cwd=app_dir,
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    try:
+        build_proc = subprocess.run(
+            [npm_bin, "run", "build"],
+            cwd=app_dir,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=300.0,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise JanitorError(f"`npm run build` timed out after 300s in {app_dir}") from exc
     if build_proc.returncode != 0:
         raise JanitorError(
             f"`npm run build` failed in {app_dir} (exit {build_proc.returncode}):\n"
             f"{(build_proc.stderr or build_proc.stdout)[-1500:]}"
         )
 
-    test_proc = subprocess.run(
-        [npm_bin, "test"],
-        cwd=app_dir,
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    try:
+        test_proc = subprocess.run(
+            [npm_bin, "test"],
+            cwd=app_dir,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=300.0,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise JanitorError(f"`npm test` timed out after 300s in {app_dir}") from exc
     if test_proc.returncode != 0:
         raise JanitorError(
             f"`npm test` failed in {app_dir} (exit {test_proc.returncode}):\n"
@@ -567,8 +635,12 @@ def create_cleanup_branch_and_pr(
     dry_run: bool = False,
 ) -> tuple[str, str | None, str | None, dict[str, Any]]:
     """Create cleanup branch, commit changes, and open a PR (or construct dry-run/skip-pr payload)."""
-    branch_name = f"chore/retire-{report.feature_name.replace('_', '-')}"
+    safe_branch_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", report.feature_name.replace("_", "-")).strip("-") or "flag"
+    branch_name = f"chore/retire-{safe_branch_slug}"
     pr_title = f"chore: retire {report.feature_name} and ship {report.winning_variant}"
+    app_rel = resolve_repo_rel_app(Path(plan.app_dir), repo_root=repo_root)
+    rg_target = "." if app_rel == "." else f"{app_rel}/"
+    git_target = "." if app_rel == "." else app_rel
 
     primary_summary = ""
     if report.goal_metrics:
@@ -605,7 +677,7 @@ def create_cleanup_branch_and_pr(
         f"- Archived feature flag `{report.feature_name}`\n"
         f"- Modified files: {', '.join(sorted(plan.modified_files)) or 'none'}\n"
         f"- Deleted files: {', '.join(sorted(plan.deleted_files)) or 'none'}\n"
-        f"- Verified `rg {report.feature_name} app/` returns 0 hits and `npm run build && npm test` passed\n"
+        f"- Verified `rg {report.feature_name} {rg_target}` returns 0 hits and `npm run build && npm test` passed\n"
     )
 
     pr_payload: dict[str, Any] = {
@@ -649,7 +721,17 @@ def create_cleanup_branch_and_pr(
 
     _run_git(["rev-parse", "--is-inside-work-tree"])
     _run_git(["checkout", "-B", branch_name])
-    _run_git(["add", "-A", "--", "app"])
+
+    # Stage ONLY planned modified/deleted paths so `.statguard/` snapshots/secrets or
+    # unrelated working-tree files are never swept into the commit when `--app-dir .` is used.
+    target_paths = [
+        (Path(rel).as_posix() if app_rel == "." else f"{app_rel}/{Path(rel).as_posix()}")
+        for rel in sorted(set(plan.modified_files) | set(plan.deleted_files))
+    ]
+    if target_paths:
+        _run_git(["add", "-A", "--", *target_paths])
+    else:
+        _run_git(["add", "-A", "--", git_target])
 
     # Only commit if staged changes exist
     diff_cached = subprocess.run(

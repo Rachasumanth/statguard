@@ -1,38 +1,66 @@
 {
   "tokenizer": "cl100k_base",
+  "endpoint_parity_count": 6,
   "unassisted_multi_endpoint": {
     "endpoints": {
       "/api/v1/environments/fs_sandbox_client_key/": 73,
-      "/api/v1/projects/1/features/": 249,
+      "/api/v1/environments/fs_sandbox_client_key/warehouse-connections/": 130,
+      "/api/v1/environments/fs_sandbox_client_key/experiment-metrics/": 348,
+      "/api/v1/projects/1/features/1/": 219,
       "/api/v1/environments/fs_sandbox_client_key/experiments/1/": 527,
-      "/api/v1/environments/fs_sandbox_client_key/experiments/1/results/": 663,
-      "/api/v1/environments/fs_sandbox_client_key/experiments/1/exposures/": 10
+      "/api/v1/environments/fs_sandbox_client_key/experiments/1/results/": 663
     },
     "bytes_breakdown": {
       "/api/v1/environments/fs_sandbox_client_key/": 249,
-      "/api/v1/projects/1/features/": 983,
+      "/api/v1/environments/fs_sandbox_client_key/warehouse-connections/": 394,
+      "/api/v1/environments/fs_sandbox_client_key/experiment-metrics/": 1210,
+      "/api/v1/projects/1/features/1/": 790,
       "/api/v1/environments/fs_sandbox_client_key/experiments/1/": 1751,
-      "/api/v1/environments/fs_sandbox_client_key/experiments/1/results/": 2465,
-      "/api/v1/environments/fs_sandbox_client_key/experiments/1/exposures/": 23
+      "/api/v1/environments/fs_sandbox_client_key/experiments/1/results/": 2465
     },
-    "total_tokens": 1522,
-    "total_bytes": 5471
+    "total_tokens": 1960,
+    "total_bytes": 6859
   },
   "skill_assisted_flagsmith_statguard_ship": {
-    "skill_md_tokens": 294,
-    "projected_check_tokens": 131,
-    "projected_eval_tokens": 153,
-    "projected_ship_dry_run_tokens": 54,
-    "payload_only_tokens": 284,
-    "payload_only_bytes": 844,
-    "full_cycle_payload_tokens": 338,
-    "full_cycle_payload_bytes": 1061,
-    "total_with_skill_md_tokens": 578,
-    "total_full_cycle_tokens": 632
+    "skill_md_tokens": 326,
+    "projected_doctor_tokens": 82,
+    "projected_check_tokens": 141,
+    "projected_eval_tokens": 212,
+    "projected_ship_dry_run_tokens": 65,
+    "payload_only_tokens": 353,
+    "payload_only_bytes": 1044,
+    "full_cycle_payload_tokens": 500,
+    "full_cycle_payload_bytes": 1641,
+    "total_with_skill_md_tokens": 679,
+    "total_without_doctor_tokens": 744,
+    "total_full_cycle_tokens": 826
   },
-  "payload_token_reduction_pct": 81.34,
-  "full_cycle_payload_reduction_pct": 77.79,
-  "total_context_reduction_pct": 58.48,
-  "tokens_saved_payload_only": 1238,
-  "tokens_saved_full_cycle_with_skill": 890
+  "payload_token_reduction_pct": 81.99,
+  "full_cycle_payload_reduction_pct": 74.49,
+  "total_without_doctor_reduction_pct": 62.04,
+  "total_context_reduction_pct": 57.86,
+  "tokens_saved_payload_only": 1607,
+  "tokens_saved_without_doctor": 1216,
+  "tokens_saved_full_cycle_with_skill": 1134,
+  "live_cloud_endpoint_parity": {
+    "experiment_id": 1712,
+    "endpoints": {
+      "/api/v1/environments/<REDACTED>/": 193,
+      "/api/v1/environments/<REDACTED>/warehouse-connections/": 101,
+      "/api/v1/environments/<REDACTED>/experiment-metrics/": 349,
+      "/api/v1/projects/56960/features/308209/": 355,
+      "/api/v1/environments/<REDACTED>/experiments/1712/": 557,
+      "/api/v1/environments/<REDACTED>/experiments/1712/results/": 8
+    },
+    "bytes_breakdown": {
+      "/api/v1/environments/<REDACTED>/": 590,
+      "/api/v1/environments/<REDACTED>/warehouse-connections/": 306,
+      "/api/v1/environments/<REDACTED>/experiment-metrics/": 1211,
+      "/api/v1/projects/56960/features/308209/": 1135,
+      "/api/v1/environments/<REDACTED>/experiments/1712/": 1812,
+      "/api/v1/environments/<REDACTED>/experiments/1712/results/": 21
+    },
+    "total_tokens": 1563,
+    "total_bytes": 5075
+  }
 }

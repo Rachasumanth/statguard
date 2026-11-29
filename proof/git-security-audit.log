@@ -2,10 +2,12 @@
 -- git check-ignore sensitive files --
 .gitignore:2:.env	.env
 .gitignore:3:.env.*	.env.sandbox
-.gitignore:5:flagsmith.env	flagsmith.env
-.gitignore:6:flagsmith.json	flagsmith.json
+.gitignore:4:.env.oss	.env.oss
+.gitignore:6:flagsmith.env	flagsmith.env
+.gitignore:7:flagsmith.json	flagsmith.json
+.gitignore:29:.statguard/	.statguard/test.json
 -- git check-ignore proof/aa-baseline.log (expect exit 1) -> exit=1 --
 -- tracked sensitive files count: 0 --
--- working tree files scanned: 93, secret findings: 0 --
--- git log -p lines scanned: 22396, secret findings: 0 --
+-- working tree files scanned: 106, secret findings: 0 --
+-- git log -p lines scanned: 26509, secret findings: 0 --
 RESULT: PASS (0 secret leaks in working tree, proof/, README.md, or git log -p)

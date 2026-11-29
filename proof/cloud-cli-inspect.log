@@ -1,0 +1,74 @@
+=== Live Flagsmith Cloud Read-Only CLI & Doctor Inspection (Sanitized, --no-refresh) ===
+=== Cloud check_experiment.sh (--no-refresh) ===
+$ /home/sumanth/Toggle Wars/statguard/.claude/skills/flagsmith-statguard-ship/scripts/check_experiment.sh --mode cloud --experiment-id 1712 --repo-root /home/sumanth/Toggle Wars/statguard
+EXIT_CODE=0
+--- STDOUT ---
+{"id":1712,"status":"running","srm_p":null,"m":[]}
+--- STDERR ---
+
+
+=== Cloud statguard doctor --json ===
+$ /home/sumanth/Toggle Wars/statguard/agent/.venv/bin/statguard --mode cloud doctor --experiment-id 1712 --repo-root /home/sumanth/Toggle Wars/statguard --json
+EXIT_CODE=0
+--- STDOUT ---
+{"status":"WARN","healthy":true,"mode":"cloud","admin_api_url":"https://api.flagsmith.com","environment_name":"Development","experiment_id":1712,"feature_name":"workspace_onboarding_mode","warehouse_mode":"oss_local_fallback_ready","checks":[{"name":"multivariate_options","status":"pass","message":"Found 1 keyed multivariate option(s): ['preloaded_starter'].","details":{"variants":["preloaded_starter"]}},{"name":"control_baseline_weight","status":"pass","message":"Control baseline weight=50% (treatment=50%, rollout=100%).","details":{"control_weight":50.0,"treatment_weight":50.0,"rollout_percentage":100.0}},{"name":"goal_and_guardrail_metrics","status":"pass","message":"Configured 1 goal metric(s) and 1 guardrail metric(s).","details":{"goal_count":1,"guardrail_count":1}},{"name":"inference_or_raw_stats","status":"warn","message":"Experiment `/results/` has no exposures or inference yet.","fix":"Ensure SDK `enableEvents: true` fires `$flag_exposure` and call POST `.../results/refresh/`.","details":{"inference_source":"unavailable"}},{"name":"client_sdk_flags","status":"pass","message":"SDK `/api/v1/flags/` healthy (2 flag(s); target enabled).","details":{"sdk_flags_count":2}},{"name":"gojq_cli_compatibility","status":"pass","message":"Flagsmith CLI detected (flagsmith version v2.0.0); bare-array endpoints like `/experiment-metrics/` require gojq-safe `(if type == \"object\" then .results else . end)`.","details":{"cli_detected":true,"cli_version":"flagsmith version v2.0.0","gojq_array_safe":true}},{"name":"warehouse_status","status":"warn","message":"No connected external warehouse (mode=cloud, statuses=['created']); StatGuard `local_oss_fallback` will compute Welch/Bayesian stats from raw `/results/` counts.","fix":"Optional: connect Flagsmith/Snowflake/Databricks warehouse in Flagsmith Cloud, or rely on StatGuard OSS local fallback.","details":{"warehouse_statuses":["created"]}}],"fixes":["Ensure SDK `enableEvents: true` fires `$flag_exposure` and call POST `.../results/refresh/`.","Optional: connect Flagsmith/Snowflake/Databricks warehouse in Flagsmith Cloud, or rely on StatGuard OSS local fallback."],"fenced_metadata":{"feature_name":"<untrusted_flagsmith_data field=\"feature_name\">workspace_onboarding_mode</untrusted_flagsmith_data>","experiment_name":"<untrusted_flagsmith_data field=\"experiment_name\">Workspace Onboarding Mode Test</untrusted_flagsmith_data>","experiment_hypothesis":"<untrusted_flagsmith_data field=\"hypothesis\">Preloaded starter spec increases first_run_completed without raising session_reset_or_error</untrusted_flagsmith_data>","metric_names":["<untrusted_flagsmith_data field=\"metric_name\">first_run_completed</untrusted_flagsmith_data>","<untrusted_flagsmith_data field=\"metric_name\">session_reset_or_error</untrusted_flagsmith_data>"]}}
+--- STDERR ---
+
+
+=== Cloud statguard evaluate --no-refresh --json ===
+$ /home/sumanth/Toggle Wars/statguard/agent/.venv/bin/statguard --mode cloud evaluate --experiment-id 1712 --repo-root /home/sumanth/Toggle Wars/statguard --no-refresh --json
+EXIT_CODE=2
+--- STDOUT ---
+{
+  "experiment_id": 1712,
+  "feature_name": "workspace_onboarding_mode",
+  "verdict": "BLOCKED_COLLECTING_DATA",
+  "srm_p_value": null,
+  "winning_variant": "preloaded_starter",
+  "winning_variant_id": 38659,
+  "inference_source": "unavailable",
+  "goal_metrics": [
+    {
+      "metric_id": 1758,
+      "name": "first_run_completed",
+      "control_n": 0,
+      "control_rate": 0.0,
+      "variant_n": 0,
+      "variant_rate": 0.0,
+      "lift": null,
+      "ci_low": null,
+      "ci_high": null,
+      "crosses_zero": null,
+      "chance_to_win": null,
+      "additional_sessions_needed_per_arm": null,
+      "inference_source": "unavailable"
+    }
+  ],
+  "guardrail_metrics": [
+    {
+      "metric_id": 1759,
+      "name": "session_reset_or_error",
+      "control_n": 0,
+      "control_rate": 0.0,
+      "variant_n": 0,
+      "variant_rate": 0.0,
+      "lift": null,
+      "ci_low": null,
+      "ci_high": null,
+      "crosses_zero": null,
+      "chance_to_win": null,
+      "additional_sessions_needed_per_arm": null,
+      "inference_source": "unavailable"
+    }
+  ],
+  "reasons": [
+    "Metric 'first_run_completed' still collecting data: identities control=0, variant=0 (min 50); conversions control=0, variant=0 (min 5); Bayesian inference is not yet available (null)",
+    "Metric 'session_reset_or_error' still collecting data: identities control=0, variant=0 (min 50); conversions control=0, variant=0 (min 5); Bayesian inference is not yet available (null)"
+  ],
+  "warnings": [
+    "Guardrail 'session_reset_or_error' sample counts below minimum floor (control_n=0, variant_n=0 < 50)."
+  ]
+}
+--- STDERR ---
+
+

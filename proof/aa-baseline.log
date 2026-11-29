@@ -9,6 +9,7 @@ EXIT_CODE=2
   "srm_p_value": 0.462433,
   "winning_variant": "preloaded_starter",
   "winning_variant_id": 1,
+  "inference_source": "flagsmith_warehouse",
   "goal_metrics": [
     {
       "metric_id": 1,
@@ -20,8 +21,10 @@ EXIT_CODE=2
       "lift": -0.014773,
       "ci_low": -0.249668,
       "ci_high": 0.220122,
+      "crosses_zero": true,
       "chance_to_win": 0.450948,
-      "additional_sessions_needed_per_arm": null
+      "additional_sessions_needed_per_arm": null,
+      "inference_source": "flagsmith_warehouse"
     }
   ],
   "guardrail_metrics": [
@@ -35,8 +38,10 @@ EXIT_CODE=2
       "lift": -0.127761,
       "ci_low": -0.588909,
       "ci_high": 0.333386,
+      "crosses_zero": true,
       "chance_to_win": 0.706439,
-      "additional_sessions_needed_per_arm": null
+      "additional_sessions_needed_per_arm": null,
+      "inference_source": "flagsmith_warehouse"
     }
   ],
   "reasons": [

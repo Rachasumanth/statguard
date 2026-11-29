@@ -1,6 +1,12 @@
 import React from 'react';
 import { RefreshCw } from 'lucide-react';
+import type { FlagsmithConnectionLabel } from '../config/flagsmithConfig';
 
+/**
+ * Compact persistent footer exposing Flagsmith experiment provenance (`flagName`,
+ * `value`, `variant`, `source`), active `visitorId`, latest tracked event, and
+ * one-click Visitor ID rotation for repeatable Track 01 verification.
+ */
 export interface StatusFooterProps {
   flagName: string | null;
   value: string;
@@ -9,6 +15,8 @@ export interface StatusFooterProps {
   visitorId: string;
   lastEvent: string | null;
   onNewVisitorId: () => void;
+  connectionLabel?: FlagsmithConnectionLabel;
+  isPreviewOverride?: boolean;
 }
 
 export const StatusFooter: React.FC<StatusFooterProps> = ({
@@ -19,6 +27,8 @@ export const StatusFooter: React.FC<StatusFooterProps> = ({
   visitorId,
   lastEvent,
   onNewVisitorId,
+  connectionLabel,
+  isPreviewOverride = false,
 }) => {
   const sourceClass =
     source === 'SERVER'
@@ -47,6 +57,12 @@ export const StatusFooter: React.FC<StatusFooterProps> = ({
             <span className="footer-kv-label">Source:</span>
             <span className={`footer-kv-value ${sourceClass}`}>{source}</span>
           </span>
+          {connectionLabel && (
+            <span className="footer-kv" data-testid="footer-connection">
+              <span className="footer-kv-label">Target:</span>
+              <span className="footer-kv-value">{connectionLabel}</span>
+            </span>
+          )}
           <span className="footer-kv" data-testid="footer-visitor-id">
             <span className="footer-kv-label">Visitor ID:</span>
             <span className="footer-kv-value">{visitorId}</span>
@@ -57,12 +73,17 @@ export const StatusFooter: React.FC<StatusFooterProps> = ({
               <span className="footer-kv-value">{lastEvent}</span>
             </span>
           )}
+          {isPreviewOverride && (
+            <span className="footer-kv" data-testid="footer-preview-pill">
+              <span className="footer-kv-value source-default">PREVIEW OVERRIDE (non-tracking)</span>
+            </span>
+          )}
         </div>
 
         <div className="footer-actions">
           <span className="footer-note">
             {flagName
-              ? 'Bucketed by Flagsmith from Visitor ID (?visitor_id=vis_... supported)'
+              ? 'Bucketed by Flagsmith (?visitor_id=vis_... & ?variant=... preview supported)'
               : 'Permanent shipped onboarding experience'}
           </span>
           <button

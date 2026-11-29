@@ -15,6 +15,7 @@ import {
     compareProportionStats,
     mulberry32,
     parseArgs,
+    resolveConnectionConfig,
     runSimulation,
 } from './simulate.mjs';
 
@@ -171,6 +172,8 @@ test('parseArgs enforces mode defaults and CLI flag validation', () => {
     assert.throws(() => parseArgs(['--mode', 'invalid']), /Invalid|Missing/i);
     assert.throws(() => parseArgs(['--mode', 'smoke', '--count', '0']), /positive integer/i);
     assert.throws(() => parseArgs(['--mode', 'smoke', '--seed', 'abc']), /integer/i);
+    assert.throws(() => parseArgs(['--mode', 'smoke', '--seed', '   ']), /integer/i);
+    assert.throws(() => parseArgs(['--mode', 'smoke', '--json=false']), /Unknown argument/i);
     assert.throws(() => parseArgs(['--mode', 'smoke', '--unknown']), /Unknown argument/i);
 });
 
@@ -445,4 +448,32 @@ test('CLI subprocess outputs clean JSON without leaking environment keys', async
     } finally {
         await mock.close();
     }
+});
+
+test('resolveConnectionConfig supports oss, cloud, derived events URL, and custom flag name', () => {
+    const ossCfg = resolveConnectionConfig(
+        { disableEnvFile: true },
+        {
+            STATGUARD_MODE: 'oss',
+            FLAGSMITH_CLIENT_KEY: 'oss_env_key',
+            FLAGSMITH_API_URL: 'http://localhost:8080/api/v1/',
+            VITE_FLAGSMITH_FLAG_NAME: 'custom_onboarding_flag',
+        }
+    );
+    assert.equal(ossCfg.environmentKey, 'oss_env_key');
+    assert.equal(ossCfg.apiUrl, 'http://localhost:8080/api/v1/');
+    assert.equal(ossCfg.eventsApiUrl, 'http://localhost:8080/api/');
+    assert.equal(ossCfg.featureName, 'custom_onboarding_flag');
+
+    const cloudCfg = resolveConnectionConfig(
+        { disableEnvFile: true },
+        {
+            STATGUARD_MODE: 'cloud',
+            VITE_FLAGSMITH_ENV_KEY: 'cloud_env_key',
+        }
+    );
+    assert.equal(cloudCfg.environmentKey, 'cloud_env_key');
+    assert.equal(cloudCfg.apiUrl, 'https://edge.api.flagsmith.com/api/v1/');
+    assert.equal(cloudCfg.eventsApiUrl, 'https://events.api.flagsmith.com/');
+    assert.equal(cloudCfg.featureName, FEATURE_NAME);
 });

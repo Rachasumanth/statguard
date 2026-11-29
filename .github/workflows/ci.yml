@@ -1,0 +1,85 @@
+# Self-contained CI pipeline (runs on push & pull_request with zero live Flagsmith secrets required).
+name: StatGuard CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  app-and-traffic:
+    name: App Build & Tests + Traffic Simulator
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: |
+            app/package-lock.json
+            scripts/traffic/package-lock.json
+
+      - name: Test & Build Web App (app/)
+        working-directory: app
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Test Traffic Simulator (scripts/traffic/)
+        working-directory: scripts/traffic
+        run: |
+          npm ci
+          npm test
+
+  agent-and-contracts:
+    name: Agent Suite, Contract Tests & Skill Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system tools (jq, ripgrep) & validate shell syntax
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq jq ripgrep
+          bash -n .claude/skills/flagsmith-statguard-ship/scripts/*.sh
+          bash -n scripts/setup/*.sh
+
+      - name: Install & Test StatGuard Agent (agent/)
+        working-directory: agent
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          pytest -v
+
+      # Validate Agent Skill spec (`skills-ref==0.1.1`) and run contract/secret-leak tests.
+      - name: Install Contract & Skill Tooling and Validate Skill
+        run: |
+          pip install pytest httpx tiktoken skills-ref==0.1.1
+          if ! command -v skills-ref >/dev/null 2>&1 && command -v agentskills >/dev/null 2>&1; then
+            ln -sf "$(command -v agentskills)" "$(dirname "$(command -v agentskills)")/skills-ref"
+          fi
+          skills-ref validate .claude/skills/flagsmith-statguard-ship
+          skills-ref read-properties .claude/skills/flagsmith-statguard-ship >/dev/null
+
+      - name: Run Contract & Secret Security Audit Tests (tests/test_contracts.py)
+        env:
+          PYTHONPATH: .
+        run: |
+          pytest tests/test_contracts.py -v

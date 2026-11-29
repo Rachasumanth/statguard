@@ -1,7 +1,7 @@
 {
   "name": "statguard-traffic-sim",
   "version": "1.0.0",
-  "description": "Deterministic Flagsmith experiment traffic simulator for StatGuard + Workspace Sandbox",
+  "description": "Deterministic Flagsmith experiment traffic simulator for StatGuard — API Contract Bench",
   "private": true,
   "type": "module",
   "engines": {

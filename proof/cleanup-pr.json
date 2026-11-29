@@ -2,7 +2,7 @@
   "mode": "dry_run_skip_pr",
   "base": "main",
   "head": "chore/retire-workspace-onboarding-mode",
-  "commit_sha": "6509f22040a0f5a1d200c5cad25c631a6e4b9788",
+  "commit_sha": "2e7707c7657fee6153639f5dd09c1123aeb746c3",
   "title": "chore: retire workspace_onboarding_mode and ship preloaded_starter",
   "experiment_id": 1,
   "experiment_status": "completed",
@@ -19,6 +19,7 @@
     "srm_p_value": 0.0771,
     "winning_variant": "preloaded_starter",
     "winning_variant_id": 1,
+    "inference_source": "flagsmith_warehouse",
     "goal_metrics": [
       {
         "metric_id": 1,
@@ -30,8 +31,10 @@
         "lift": 0.549479,
         "ci_low": 0.269025,
         "ci_high": 0.829934,
+        "crosses_zero": false,
         "chance_to_win": 0.999938,
-        "additional_sessions_needed_per_arm": 0
+        "additional_sessions_needed_per_arm": 0,
+        "inference_source": "flagsmith_warehouse"
       }
     ],
     "guardrail_metrics": [
@@ -45,8 +48,10 @@
         "lift": -0.215385,
         "ci_low": -0.585118,
         "ci_high": 0.154349,
+        "crosses_zero": true,
         "chance_to_win": 0.873223,
-        "additional_sessions_needed_per_arm": null
+        "additional_sessions_needed_per_arm": null,
+        "inference_source": "flagsmith_warehouse"
       }
     ],
     "reasons": [

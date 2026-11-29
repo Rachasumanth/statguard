@@ -9,6 +9,7 @@ EXIT_CODE=2
   "srm_p_value": 0.4795,
   "winning_variant": "preloaded_starter",
   "winning_variant_id": 1,
+  "inference_source": "flagsmith_warehouse",
   "goal_metrics": [
     {
       "metric_id": 1,
@@ -20,8 +21,10 @@ EXIT_CODE=2
       "lift": 0.45823,
       "ci_low": 0.188638,
       "ci_high": 0.727822,
+      "crosses_zero": false,
       "chance_to_win": 0.999568,
-      "additional_sessions_needed_per_arm": 0
+      "additional_sessions_needed_per_arm": 0,
+      "inference_source": "flagsmith_warehouse"
     }
   ],
   "guardrail_metrics": [
@@ -35,8 +38,10 @@ EXIT_CODE=2
       "lift": 1.386694,
       "ci_low": 0.523982,
       "ci_high": 2.249407,
+      "crosses_zero": false,
       "chance_to_win": 0.000815,
-      "additional_sessions_needed_per_arm": null
+      "additional_sessions_needed_per_arm": null,
+      "inference_source": "flagsmith_warehouse"
     }
   ],
   "reasons": [
@@ -47,13 +52,16 @@ EXIT_CODE=2
 
 
 === Guardrail Block Ship Refusal ===
-$ /home/sumanth/Toggle Wars/statguard/agent/.venv/bin/statguard ship --experiment-id 1 --repo-root /home/sumanth/Toggle Wars/statguard --env-key fs_sandbox_client_key --skip-pr
+$ /home/sumanth/Toggle Wars/statguard/agent/.venv/bin/statguard ship --experiment-id 1 --repo-root /tmp/statguard_guard_refusal_pad8eqbf --env-key fs_sandbox_client_key --skip-pr
 EXIT_CODE=2
 --- STDOUT ---
 === StatGuard Evaluation: Experiment #1 (workspace_onboarding_mode) ===
 Verdict:          BLOCKED_GUARDRAIL
 Candidate/Winner: preloaded_starter (option_id=1)
 SRM p-value:      0.4795001221869535
+Inference Source: flagsmith_warehouse
+Environment:      Development
+Hypothesis:       <untrusted_flagsmith_data field="hypothesis">Preloaded starter spec increases first_run_completed without raising session_reset_or_error</untrusted_flagsmith_data>
 
 Metrics:
   - [GOAL] first_run_completed: control=30.2% (n=410), variant=44.1% (n=390), lift=+45.8%, 95% CI=[+18.9%, +72.8%], win_prob=100.0%

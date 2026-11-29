@@ -1,9 +1,17 @@
-"""In-memory and optional JSON-backed state store for the Flagsmith Sandbox."""
+"""In-memory and optional JSON-backed state store for the Flagsmith Sandbox.
+
+WHY: Lets judges, CI, and offline tests run deterministic Flagsmith API/SDK flows
+(SHA-256 identity bucketing, `$flag_exposure` dedupe + variant-flip quarantine,
+5-minute refresh 429 cooldown parity, and preseeded `mirage`/`guardrail`/`srm`/`converged`
+scenarios) without polluting live Flagsmith Cloud experiment statistics.
+"""
 
 from __future__ import annotations
 
 import json
 import math
+import os
+import secrets
 import threading
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -344,9 +352,16 @@ class SandboxStore:
             },
         }
         target = self.state_dir / "sandbox_state.json"
-        tmp = self.state_dir / "sandbox_state.json.tmp"
-        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        tmp.replace(target)
+        tmp = self.state_dir / f".sandbox_state.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        try:
+            with tmp.open("w", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload, indent=2))
+                handle.flush()
+                os.fsync(handle.fileno())
+            tmp.replace(target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
     def _load_from_disk(self, state_file: Path) -> None:
         data = json.loads(state_file.read_text(encoding="utf-8"))
@@ -590,7 +605,10 @@ class SandboxStore:
                     if t == "boolean":
                         feat.env_value = str(raw_val).lower() == "true"
                     elif t == "integer":
-                        feat.env_value = int(raw_val)
+                        try:
+                            feat.env_value = int(raw_val)
+                        except (TypeError, ValueError) as exc:
+                            raise SandboxAPIError(400, {"value": [f"Invalid integer value: {raw_val!r}"]}) from exc
                     else:
                         feat.env_value = raw_val
                 if "variants" in env_def:
@@ -1323,7 +1341,8 @@ class SandboxStore:
     ) -> dict[str, Any]:
         exp = self._active_experiment_for_feature(env_key, feat.id)
         if exp is not None and exp.rollout.get("enabled", True):
-            rollout_pct = float(exp.rollout.get("rollout_percentage", 100.0))
+            raw_rollout_pct = exp.rollout.get("rollout_percentage")
+            rollout_pct = float(raw_rollout_pct) if raw_rollout_pct is not None else 100.0
             enrolled = rollout_pct >= 100.0 or (
                 hashed_percentage_sha256(f"rollout:{exp.id}", identifier) < rollout_pct
             )
@@ -1332,7 +1351,7 @@ class SandboxStore:
                 cumulative = 0.0
                 for mv in exp.rollout.get("multivariate_feature_state_values") or []:
                     oid = int(mv["multivariate_feature_option"])
-                    alloc = float(mv["percentage_allocation"])
+                    alloc = float(mv.get("percentage_allocation") or 0.0)
                     cumulative += alloc
                     if bucket < cumulative:
                         opt = next((o for o in feat.multivariate_options if o.id == oid), None)
@@ -1601,21 +1620,21 @@ class SandboxStore:
         return exp["id"]
 
     def seed_scenario(self, scenario: str) -> dict[str, Any]:
-        scenarios: dict[str, tuple[int, int, int, int, int, int, int, int]] = {
+        scenarios: dict[str, tuple[int, int, int, int, int, int]] = {
             # (ctrl_n, trt_n, ctrl_conv, trt_conv, ctrl_guard, trt_guard)
-            "collecting": (30, 30, 10, 14, 2, 2, 0, 0),
-            "aa": (400, 400, 120, 121, 32, 32, 0, 0),
-            "mirage": (247, 255, 75, 89, 20, 20, 0, 0),
-            "guardrail": (400, 400, 120, 184, 32, 88, 0, 0),
-            "converged": (400, 400, 120, 184, 32, 30, 0, 0),
-            "srm": (350, 150, 105, 70, 28, 12, 0, 0),
+            "collecting": (30, 30, 10, 14, 2, 2),
+            "aa": (400, 400, 120, 121, 32, 32),
+            "mirage": (259, 243, 81, 85, 23, 13),
+            "guardrail": (400, 400, 120, 184, 32, 88),
+            "converged": (400, 400, 120, 184, 32, 30),
+            "srm": (350, 150, 105, 70, 28, 12),
         }
         if scenario not in scenarios:
             raise SandboxAPIError(
                 400,
                 f"Unknown scenario {scenario!r}. Choose from: {', '.join(sorted(scenarios))}.",
             )
-        ctrl_n, trt_n, ctrl_conv, trt_conv, ctrl_guard, trt_guard, _, _ = scenarios[scenario]
+        ctrl_n, trt_n, ctrl_conv, trt_conv, ctrl_guard, trt_guard = scenarios[scenario]
 
         with self._lock:
             self._init_empty(preseed=True)

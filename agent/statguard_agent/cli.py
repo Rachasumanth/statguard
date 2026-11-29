@@ -1,4 +1,13 @@
-"""CLI entrypoint for `statguard` and `python -m statguard_agent`."""
+"""CLI entrypoint for `statguard` and `python -m statguard_agent`.
+
+Commands & safety model:
+- `statguard doctor`    -- Read-only 7-point preflight health check (warehouse & OSS readiness).
+- `statguard evaluate`  -- Read-only 4-gate Bayesian scorecard (`exit 0` SHIP_READY, `2` blocked).
+- `statguard confirm`   -- Human-only TTY confirmation for MCP `challenge_id` (refuses piped stdin).
+- `statguard ship`      -- Interactive `APPROVE` + `--allow-prod` guard + pre-write rollback
+                           snapshot -> complete experiment -> archive flag -> clean code -> PR.
+- `statguard scan-dead-code` -- Inventory flag markers and generic hits in an app directory.
+"""
 
 from __future__ import annotations
 
@@ -9,9 +18,9 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from .approval import format_scorecard, prompt_for_approval
+from .approval import format_doctor_report, format_scorecard, prompt_for_approval
 from .client import FlagsmithClient, StatGuardError, load_config
-from .gatekeeper import evaluate_experiment
+from .gatekeeper import evaluate_experiment, run_doctor
 from .janitor import (
     JanitorError,
     apply_dead_code_cleanup,
@@ -22,14 +31,21 @@ from .janitor import (
     verify_plan_clears_references,
 )
 from .models import EXIT_ABORTED, EXIT_BLOCKED, EXIT_ERROR, EXIT_OK, ShipReport, Verdict
+from .security import (
+    SecurityError,
+    confirm_challenge_cli,
+    require_prod_opt_in,
+    resolve_state_dir,
+    save_prewrite_snapshot,
+)
 
 
 def _add_shared_mode_args(parser: argparse.ArgumentParser, *, suppress_default: bool = False) -> None:
     mode_kwargs = {"default": argparse.SUPPRESS} if suppress_default else {"default": None}
     parser.add_argument(
         "--mode",
-        choices=("sandbox", "cloud"),
-        help="Flagsmith target mode (auto-loads .env.sandbox or .env when unset)",
+        choices=("sandbox", "cloud", "oss"),
+        help="Flagsmith target mode (cloud, oss, or sandbox; auto-detected from .env when unset)",
         **mode_kwargs,
     )
 
@@ -37,7 +53,7 @@ def _add_shared_mode_args(parser: argparse.ArgumentParser, *, suppress_default: 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="statguard",
-        description="StatGuard Bayesian Gatekeeper, Human Approval Gate, and Dead-Code Janitor",
+        description="StatGuard Bayesian Gatekeeper, Human Approval Gate, Doctor, and Dead-Code Janitor",
     )
     _add_shared_mode_args(parser, suppress_default=False)
 
@@ -51,21 +67,44 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_shared_mode_args(eval_p, suppress_default=True)
     eval_p.add_argument("--experiment-id", type=int, default=None, help="Flagsmith experiment ID")
     eval_p.add_argument("--env-key", default=None, help="Flagsmith environment key")
+    eval_p.add_argument("--repo-root", type=Path, default=None, help="Optional repository root for .env lookup")
     eval_p.add_argument("--no-refresh", action="store_true", help="Skip POST .../results/refresh/")
     eval_p.add_argument("--json", action="store_true", help="Emit JSON matching CONTRACTS.md 5.4")
+
+    # doctor
+    doc_p = subparsers.add_parser(
+        "doctor",
+        help="Run preflight experiment & telemetry diagnostics (multivariate keys, weights, metrics, warehouse/OSS fallback)",
+    )
+    _add_shared_mode_args(doc_p, suppress_default=True)
+    doc_p.add_argument("--experiment-id", type=int, default=None, help="Flagsmith experiment ID (auto-discovers if unset)")
+    doc_p.add_argument("--env-key", default=None, help="Flagsmith environment key")
+    doc_p.add_argument("--repo-root", type=Path, default=Path("."), help="Repository root for .env lookup")
+    doc_p.add_argument("--json", action="store_true", help="Emit compact diagnostic JSON with fixes")
+
+    # confirm
+    conf_p = subparsers.add_parser(
+        "confirm",
+        help="Human TTY interactive confirmation for an MCP approval challenge ID",
+    )
+    conf_p.add_argument("challenge_id", help="Challenge ID issued by statguard_evaluate_gate / statguard_cleanup_flag_debt")
+    conf_p.add_argument("--repo-root", type=Path, default=Path("."), help="Repository root containing .statguard/")
+    conf_p.add_argument("--json", action="store_true", help="Emit JSON confirmation receipt")
 
     # ship
     ship_p = subparsers.add_parser(
         "ship",
-        help="Evaluate gates, prompt for interactive APPROVE, roll out winner, clean code, and open PR",
+        help="Evaluate gates, prompt for interactive APPROVE, snapshot & roll out winner, clean code, and open PR",
     )
     _add_shared_mode_args(ship_p, suppress_default=True)
     ship_p.add_argument("--experiment-id", type=int, default=None, help="Flagsmith experiment ID")
-    ship_p.add_argument("--repo-root", type=Path, default=Path("."), help="Repository root containing app/")
+    ship_p.add_argument("--repo-root", type=Path, default=Path("."), help="Repository root")
+    ship_p.add_argument("--app-dir", type=Path, default=None, help="Application directory to clean (default: <repo-root>/app)")
     ship_p.add_argument("--env-key", default=None, help="Flagsmith environment key")
     ship_p.add_argument("--no-refresh", action="store_true", help="Skip POST .../results/refresh/")
     ship_p.add_argument("--skip-pr", action="store_true", help="Commit cleanup branch locally without gh pr create")
     ship_p.add_argument("--dry-run", action="store_true", help="Preview rollout & PR payload without mutating Flagsmith or files")
+    ship_p.add_argument("--allow-prod", action="store_true", help="Required opt-in before mutating prod/production/live environments")
     ship_p.add_argument("--base-branch", default="main", help="Target base branch for gh pr create")
     ship_p.add_argument("--json", action="store_true", help="Emit structured JSON output to stdout")
 
@@ -87,19 +126,47 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _resolve_experiment_id(arg_val: int | None) -> int:
+def _resolve_experiment_id(arg_val: int | None, *, config_exp_id: int | None = None) -> int:
     if arg_val is not None:
         return arg_val
-    env_val = os.environ.get("FLAGSMITH_EXPERIMENT_ID")
-    if env_val and env_val.isdigit():
+    env_val = (os.environ.get("FLAGSMITH_EXPERIMENT_ID") or "").strip()
+    if env_val.isdigit():
         return int(env_val)
+    if config_exp_id is not None:
+        return config_exp_id
     raise StatGuardError("Missing --experiment-id (and FLAGSMITH_EXPERIMENT_ID is not set).")
 
 
+def _resolve_optional_experiment_id(arg_val: int | None, *, config_exp_id: int | None = None) -> int | None:
+    if arg_val is not None:
+        return arg_val
+    env_val = (os.environ.get("FLAGSMITH_EXPERIMENT_ID") or "").strip()
+    if env_val.isdigit():
+        return int(env_val)
+    return config_exp_id
+
+
+def _resolve_app_dir(repo_root: Path, app_dir_arg: Path | None) -> Path:
+    if app_dir_arg is None:
+        return (repo_root / "app").resolve()
+    if app_dir_arg.is_absolute():
+        return app_dir_arg.resolve()
+    candidate = (repo_root / app_dir_arg).resolve()
+    if candidate.exists():
+        return candidate
+    return app_dir_arg.resolve()
+
+
+def _allow_prod_enabled(arg_flag: bool) -> bool:
+    if arg_flag:
+        return True
+    return os.environ.get("STATGUARD_ALLOW_PROD", "").strip().lower() in ("1", "true", "yes")
+
+
 def _handle_evaluate(args: argparse.Namespace) -> int:
-    repo_hint = Path.cwd()
+    repo_hint = args.repo_root.resolve() if getattr(args, "repo_root", None) else Path.cwd()
     config = load_config(mode=getattr(args, "mode", None), env_key=args.env_key, repo_root=repo_hint)
-    exp_id = _resolve_experiment_id(args.experiment_id)
+    exp_id = _resolve_experiment_id(args.experiment_id, config_exp_id=config.experiment_id)
 
     with FlagsmithClient(config) as client:
         report = evaluate_experiment(
@@ -117,11 +184,66 @@ def _handle_evaluate(args: argparse.Namespace) -> int:
     return EXIT_OK if report.verdict == Verdict.SHIP_READY else EXIT_BLOCKED
 
 
+def _handle_doctor(args: argparse.Namespace) -> int:
+    repo_root = args.repo_root.resolve()
+    config = load_config(mode=getattr(args, "mode", None), env_key=args.env_key, repo_root=repo_root)
+    exp_id = _resolve_optional_experiment_id(args.experiment_id, config_exp_id=config.experiment_id)
+
+    with FlagsmithClient(config) as client:
+        report = run_doctor(client, experiment_id=exp_id, env_key=config.env_key)
+
+    if args.json:
+        print(json.dumps(report.to_dict(), separators=(",", ":")))
+    else:
+        print(format_doctor_report(report))
+
+    return EXIT_OK if report.healthy else EXIT_BLOCKED
+
+
+def _handle_confirm(args: argparse.Namespace) -> int:
+    repo_root = args.repo_root.resolve()
+    state_dir = resolve_state_dir(repo_root=repo_root)
+    ui_stream = sys.stderr if args.json else sys.stdout
+    try:
+        confirmed = confirm_challenge_cli(
+            args.challenge_id.strip(),
+            state_dir=state_dir,
+            output_stream=ui_stream,
+        )
+    except SecurityError as exc:
+        if exc.code == "APPROVAL_DECLINED":
+            if args.json:
+                print(json.dumps({"confirmed": False, "code": exc.code, "message": str(exc)}, indent=2))
+            else:
+                print(str(exc))
+            return EXIT_ABORTED
+        raise
+
+    receipt = {
+        "confirmed": True,
+        "challenge_id": confirmed.challenge_id,
+        "action": confirmed.action,
+        "experiment_id": confirmed.experiment_id,
+        "feature_name": confirmed.feature_name,
+        "winning_variant": confirmed.winning_variant,
+        "status": confirmed.status,
+    }
+    if args.json:
+        print(json.dumps(receipt, indent=2))
+    else:
+        print(
+            f"Confirmed challenge '{confirmed.challenge_id}' for {confirmed.action} "
+            f"(experiment #{confirmed.experiment_id}, variant '{confirmed.winning_variant}')."
+        )
+    return EXIT_OK
+
+
 def _handle_ship(args: argparse.Namespace) -> int:
     repo_root = args.repo_root.resolve()
-    app_dir = repo_root / "app"
+    app_dir = _resolve_app_dir(repo_root, args.app_dir)
     config = load_config(mode=getattr(args, "mode", None), env_key=args.env_key, repo_root=repo_root)
-    exp_id = _resolve_experiment_id(args.experiment_id)
+    exp_id = _resolve_experiment_id(args.experiment_id, config_exp_id=config.experiment_id)
+    allow_prod = _allow_prod_enabled(bool(args.allow_prod))
 
     with FlagsmithClient(config) as client:
         report = evaluate_experiment(
@@ -141,6 +263,9 @@ def _handle_ship(args: argparse.Namespace) -> int:
         if not report.winning_variant:
             raise StatGuardError("Experiment is SHIP_READY but no winning variant could be resolved.")
 
+        if not args.dry_run:
+            require_prod_opt_in(report.environment_name, allow_prod=allow_prod)
+
         known_variants = set(report.variant_keys)
         if report.control_value:
             known_variants.add(report.control_value)
@@ -152,6 +277,7 @@ def _handle_ship(args: argparse.Namespace) -> int:
             report.feature_name,
             report.winning_variant,
             known_variants=known_variants,
+            repo_root=repo_root,
         )
         verify_plan_clears_references(plan)
 
@@ -172,6 +298,8 @@ def _handle_ship(args: argparse.Namespace) -> int:
                 winning_variant_id=report.winning_variant_id,
                 modified_files=sorted(plan.modified_files),
                 deleted_files=sorted(plan.deleted_files),
+                environment_name=report.environment_name,
+                allow_prod=allow_prod,
             )
             if args.json:
                 print(json.dumps(aborted_report.to_dict(), indent=2))
@@ -207,6 +335,8 @@ def _handle_ship(args: argparse.Namespace) -> int:
                 pr_url=pr_url,
                 pr_payload=pr_payload,
                 diff_preview=plan.diff_preview,
+                environment_name=report.environment_name,
+                allow_prod=allow_prod,
             )
             if args.json:
                 print(json.dumps(dry_report.to_dict(), indent=2))
@@ -214,6 +344,33 @@ def _handle_ship(args: argparse.Namespace) -> int:
                 print("[dry-run] Approved! Planned PR payload:")
                 print(json.dumps(pr_payload, indent=2))
             return EXIT_OK
+
+        # Capture pre-write snapshot & 1-line rollback command before any Flagsmith mutation
+        env_before = client.get_environment(config.env_key)
+        exp_before = client.get_experiment(report.experiment_id, config.env_key)
+        feat_before = (
+            client.get_feature(report.project_id, report.feature_id)
+            if report.project_id is not None and report.feature_id is not None
+            else None
+        )
+        states_before = (
+            client.list_feature_states(report.environment_id, report.feature_id)
+            if report.environment_id is not None and report.feature_id is not None
+            else []
+        )
+        snapshot = save_prewrite_snapshot(
+            experiment_id=report.experiment_id,
+            feature_name=report.feature_name,
+            admin_api_url=config.admin_api_url,
+            env_key=config.env_key,
+            project_id=report.project_id,
+            feature_id=report.feature_id,
+            environment=env_before,
+            experiment=exp_before,
+            feature_detail=feat_before,
+            feature_states=states_before,
+            repo_root=repo_root,
+        )
 
         # 1. Complete experiment in Flagsmith
         rollout_decision = "variant" if report.winning_variant_id is not None else "control"
@@ -231,7 +388,7 @@ def _handle_ship(args: argparse.Namespace) -> int:
             feature_name=report.feature_name,
         )
 
-        # 3. Remove dead code in app/, verify `rg <flag> app/` == 0, run npm build & test
+        # 3. Remove dead code in app_dir, verify `rg <flag> <app_rel>` == 0, run npm build & test
         remaining_refs = apply_dead_code_cleanup(plan)
         build_ok, tests_ok = run_app_build_and_tests(app_dir)
 
@@ -267,11 +424,17 @@ def _handle_ship(args: argparse.Namespace) -> int:
         pr_url=pr_url,
         pr_payload=pr_payload,
         diff_preview=plan.diff_preview,
+        snapshot_path=snapshot.snapshot_path,
+        rollback_command=snapshot.rollback_command,
+        environment_name=report.environment_name,
+        allow_prod=allow_prod,
     )
 
     if args.json:
         print(json.dumps(ship_report.to_dict(), indent=2))
     else:
+        print(f"Pre-write Snapshot: {snapshot.snapshot_path}")
+        print(f"1-Line Rollback:    {snapshot.rollback_command}")
         print(
             f"Shipped '{report.winning_variant}' (experiment #{report.experiment_id} completed, "
             f"flag archived via {archive_method}, branch '{branch_name}' committed at {commit_sha})."
@@ -316,13 +479,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "evaluate":
             return _handle_evaluate(args)
+        if args.command == "doctor":
+            return _handle_doctor(args)
+        if args.command == "confirm":
+            return _handle_confirm(args)
         if args.command == "ship":
             return _handle_ship(args)
         if args.command == "scan-dead-code":
             return _handle_scan_dead_code(args)
         parser.print_help()
         return EXIT_ERROR
-    except (StatGuardError, JanitorError) as exc:
+    except (StatGuardError, JanitorError, SecurityError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_ERROR
     except Exception as exc:  # pragma: no cover - defensive fallback

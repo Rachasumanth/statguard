@@ -1,4 +1,9 @@
-"""HTTP server and CLI entrypoint for the Local Flagsmith Sandbox Server."""
+"""HTTP server and CLI entrypoint for the Local Flagsmith Sandbox Server.
+
+Exposes Flagsmith-compatible SDK (`/api/v1/flags/`, `/identities/`, `/events/`),
+Admin (`/api/v1/environments/...`, `/projects/...`, `/experiments/...`), and deterministic
+sandbox control routes (`/_sandbox/reset`, `/_sandbox/seed-scenario`) with CORS & auth checks.
+"""
 
 from __future__ import annotations
 
@@ -89,9 +94,11 @@ class SandboxRequestHandler(BaseHTTPRequestHandler):
             length = int(raw_len)
         except ValueError:
             raise SandboxAPIError(400, "Invalid Content-Length header.")
+        if length < 0:
+            raise SandboxAPIError(400, "Invalid Content-Length header.")
         if length > MAX_BODY_BYTES:
             raise SandboxAPIError(413, "Failed to buffer the request body: length limit exceeded")
-        if length <= 0:
+        if length == 0:
             return {}
         raw = self.rfile.read(length)
         if not raw.strip():
@@ -313,8 +320,11 @@ class SandboxRequestHandler(BaseHTTPRequestHandler):
                 return
 
         if method == "GET" and norm == "/api/v1/features/featurestates":
-            env_id = int((query.get("environment") or ["1"])[0])
-            feat_id = int((query.get("feature") or ["0"])[0])
+            try:
+                env_id = int((query.get("environment") or ["1"])[0])
+                feat_id = int((query.get("feature") or ["0"])[0])
+            except ValueError as exc:
+                raise SandboxAPIError(400, "Invalid integer query parameter for environment or feature.") from exc
             items = store.list_feature_states(env_id, feat_id)
             self._send_json(200, {"count": len(items), "next": None, "previous": None, "results": items})
             return

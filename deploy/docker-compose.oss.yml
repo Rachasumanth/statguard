@@ -1,0 +1,96 @@
+# Self-Hosted Open-Source Flagsmith Stack for StatGuard (Track 03 Unlock)
+#
+# Quickstart (1 command):
+#   ./scripts/setup/setup_oss.sh
+#
+# Or run manually:
+#   docker compose -f deploy/docker-compose.oss.yml up -d
+#   # Then open http://127.0.0.1:8000, create an account, and configure .env.oss / .env
+#
+# Security: Never commit real passwords, Django secret keys, or Flagsmith API tokens.
+# Override defaults below via a gitignored `.env.oss` (created automatically by setup_oss.sh)
+# or exported shell variables before running `docker compose`.
+
+x-flagsmith-oss-env: &flagsmith-oss-env
+  DATABASE_URL: postgresql://${FLAGSMITH_DB_USER:-flagsmith}:${FLAGSMITH_DB_PASSWORD:-statguard_oss_local_dev_pw}@postgres:5432/${FLAGSMITH_DB_NAME:-flagsmith}
+  ENVIRONMENT: production
+  DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,flagsmith}
+  FLAGSMITH_DOMAIN: ${FLAGSMITH_DOMAIN:-127.0.0.1:8000}
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-statguard_oss_local_django_secret_override_me}
+  WAREHOUSE_CREDENTIALS_SECRET: ${WAREHOUSE_CREDENTIALS_SECRET:-statguard_oss_local_warehouse_secret_override_me}
+  # Enable Flagsmith Postgres analytics & Experimentation on OSS Flagsmith v2.295.2.
+  # TASK_RUN_METHOD=TASK_PROCESSOR offloads experiment exposure/results aggregation to the
+  # dedicated `flagsmith-task-processor` worker; StatGuard also falls back locally if inference is null.
+  USE_POSTGRES_FOR_ANALYTICS: "true"
+  EXPERIMENTATION_ENABLED: "true"
+  TASK_RUN_METHOD: TASK_PROCESSOR
+  ALLOW_REGISTRATION_WITHOUT_INVITE: "true"
+  ENABLE_EMAIL_ACTIVATION: "false"
+  ALLOW_ADMIN_INITIATION_VIA_CLI: "true"
+  PROMETHEUS_ENABLED: "true"
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${FLAGSMITH_DB_USER:-flagsmith}
+      POSTGRES_PASSWORD: ${FLAGSMITH_DB_PASSWORD:-statguard_oss_local_dev_pw}
+      POSTGRES_DB: ${FLAGSMITH_DB_NAME:-flagsmith}
+    volumes:
+      - flagsmith_oss_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d ${FLAGSMITH_DB_NAME:-flagsmith} -U ${FLAGSMITH_DB_USER:-flagsmith}"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  # One-shot schema migration barrier: `flagsmith` and `flagsmith-task-processor` wait for exit 0.
+  migrate-db:
+    image: flagsmith/flagsmith:2.295.2
+    command: ["migrate"]
+    environment:
+      <<: *flagsmith-oss-env
+    healthcheck:
+      disable: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  flagsmith:
+    image: flagsmith/flagsmith:2.295.2
+    restart: unless-stopped
+    command: ["serve"]
+    environment:
+      <<: *flagsmith-oss-env
+    ports:
+      - "${FLAGSMITH_OSS_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "flagsmith", "healthcheck", "http"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 20s
+    depends_on:
+      migrate-db:
+        condition: service_completed_successfully
+
+  flagsmith-task-processor:
+    image: flagsmith/flagsmith:2.295.2
+    restart: unless-stopped
+    command: ["run-task-processor"]
+    environment:
+      <<: *flagsmith-oss-env
+    healthcheck:
+      test: ["CMD", "flagsmith", "healthcheck", "http"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    depends_on:
+      migrate-db:
+        condition: service_completed_successfully
+
+volumes:
+  flagsmith_oss_pgdata:

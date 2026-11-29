@@ -1,4 +1,4 @@
-"""Headless Chrome screenshot capture for Workspace Sandbox UI verification."""
+"""Headless Chrome screenshot capture for StatGuard — API Contract Bench UI verification."""
 
 from __future__ import annotations
 
@@ -209,7 +209,7 @@ def capture_all_screenshots(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Capture StatGuard Workspace Sandbox UI screenshots")
+    parser = argparse.ArgumentParser(description="Capture StatGuard API Contract Bench UI screenshots")
     parser.add_argument(
         "--out-dir",
         type=Path,

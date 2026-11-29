@@ -1,7 +1,8 @@
 # Example plug-and-play GitHub Actions workflow for StatGuard statistical release gating.
 # Copy to `.github/workflows/statguard-gate.yml` (or call via `workflow_call`) and configure:
 #   Repository Secrets: FLAGSMITH_API_KEY, FLAGSMITH_ENV_KEY
-#   Repository Vars:    FLAGSMITH_EXP_ID, FLAGSMITH_MODE (defaults to "cloud")
+#   Repository Vars:    FLAGSMITH_EXP_ID, FLAGSMITH_MODE (cloud|oss|sandbox, defaults to "cloud")
+#                       Optional for OSS: FLAGSMITH_ADMIN_API_URL, FLAGSMITH_AUTH_SCHEME
 name: StatGuard Statistical Gate
 
 on:
@@ -17,13 +18,19 @@ on:
         required: false
         type: string
       mode:
-        description: "StatGuard mode (cloud or sandbox)"
+        description: "StatGuard mode (cloud, oss, or sandbox)"
         required: false
         default: "cloud"
         type: choice
         options:
           - cloud
+          - oss
           - sandbox
+      require_secrets:
+        description: "Fail instead of skipping when Flagsmith secrets/vars are unset"
+        required: false
+        default: false
+        type: boolean
   workflow_call:
     inputs:
       experiment_id:
@@ -31,15 +38,20 @@ on:
         required: false
         type: string
       mode:
-        description: "StatGuard mode (cloud or sandbox)"
+        description: "StatGuard mode (cloud, oss, or sandbox)"
         required: false
         default: "cloud"
         type: string
+      require_secrets:
+        description: "Fail instead of skipping when Flagsmith secrets/vars are unset"
+        required: false
+        default: false
+        type: boolean
     secrets:
       FLAGSMITH_API_KEY:
-        required: true
+        required: false
       FLAGSMITH_ENV_KEY:
-        required: true
+        required: false
 
 permissions:
   contents: read
@@ -55,29 +67,67 @@ jobs:
       FLAGSMITH_EXP_ID: ${{ inputs.experiment_id || vars.FLAGSMITH_EXP_ID }}
       FLAGSMITH_EXPERIMENT_ID: ${{ inputs.experiment_id || vars.FLAGSMITH_EXP_ID }}
       FLAGSMITH_MODE: ${{ inputs.mode || vars.FLAGSMITH_MODE || 'cloud' }}
+      STATGUARD_MODE: ${{ inputs.mode || vars.FLAGSMITH_MODE || 'cloud' }}
+      FLAGSMITH_ADMIN_API_URL: ${{ vars.FLAGSMITH_ADMIN_API_URL }}
+      FLAGSMITH_AUTH_SCHEME: ${{ vars.FLAGSMITH_AUTH_SCHEME || 'auto' }}
+      REQUIRE_SECRETS: ${{ inputs.require_secrets || vars.STATGUARD_REQUIRE_SECRETS || 'false' }}
+      # WHY: GitHub Actions omits repository secrets on fork PRs; normalize to strict boolean
+      # (`== true`) so non-PR or deleted-fork events never evaluate to null/empty string.
+      IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true }}
 
     steps:
+      # WHY: Skip gracefully on fork PRs (unless STATGUARD_REQUIRE_SECRETS=true on trusted branches)
+      # so external contributors never hit spurious secret failures.
+      - name: Check Flagsmith configuration & fork-PR secret availability
+        id: config
+        run: |
+          missing=""
+          [ -z "${FLAGSMITH_API_KEY:-}" ] && missing="${missing} FLAGSMITH_API_KEY"
+          [ -z "${FLAGSMITH_ENV_KEY:-}" ] && missing="${missing} FLAGSMITH_ENV_KEY"
+          [ -z "${FLAGSMITH_EXP_ID:-}" ] && missing="${missing} FLAGSMITH_EXP_ID"
+
+          if [ -n "$missing" ]; then
+            msg="Missing Flagsmith gate config:${missing}. Configure repo secrets (FLAGSMITH_API_KEY, FLAGSMITH_ENV_KEY) and var FLAGSMITH_EXP_ID."
+            {
+              echo "### StatGuard Gate Skipped"
+              echo ""
+              echo "- Reason: \`${msg}\`"
+              if [ "${IS_FORK_PR}" = "true" ]; then
+                echo "- Note: GitHub Actions does not pass repository secrets to fork \`pull_request\` workflows."
+              fi
+              echo "- To enforce strict gating on trusted branches/tags, set repo variable \`STATGUARD_REQUIRE_SECRETS=true\` or dispatch with \`require_secrets=true\`."
+            } >> "${GITHUB_STEP_SUMMARY}"
+
+            if [ "${REQUIRE_SECRETS}" = "true" ] && [ "${IS_FORK_PR}" != "true" ]; then
+              echo "::error::${msg}"
+              exit 1
+            fi
+
+            echo "::warning::${msg} Skipping live Flagsmith gate cleanly."
+            echo "has_config=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          echo "has_config=true" >> "${GITHUB_OUTPUT}"
+
       - name: Checkout repository
+        if: steps.config.outputs.has_config == 'true'
         uses: actions/checkout@v4
 
       - name: Set up Python
+        if: steps.config.outputs.has_config == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install StatGuard Agent
+        if: steps.config.outputs.has_config == 'true'
         run: |
           python -m pip install --upgrade pip
           pip install ./agent
 
-      - name: Validate Flagsmith configuration
-        run: |
-          if [ -z "${FLAGSMITH_API_KEY:-}" ] || [ -z "${FLAGSMITH_ENV_KEY:-}" ] || [ -z "${FLAGSMITH_EXP_ID:-}" ]; then
-            echo "::error::Missing required Flagsmith config (FLAGSMITH_API_KEY, FLAGSMITH_ENV_KEY, FLAGSMITH_EXP_ID)."
-            exit 1
-          fi
-
       - name: Run StatGuard Bayesian Gate Evaluation
+        if: steps.config.outputs.has_config == 'true'
         id: gate
         run: |
           set +e

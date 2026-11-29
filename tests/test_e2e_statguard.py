@@ -159,7 +159,7 @@ def test_e2e_statguard_gates_and_janitor(tmp_path: Path) -> None:
         assert aa_data["srm_p_value"] is not None and aa_data["srm_p_value"] >= 0.001
         assert aa_data["verdict"] == "BLOCKED_INCONCLUSIVE"
 
-        # Gate 3: Bayesian Mirage (502 sessions, ~84% win prob, 95% CI crosses 0)
+        # Gate 3: Bayesian Mirage (502 sessions, 79.7% win prob, 95% CI crosses 0)
         exp_id = _reset_and_provision(base_url, env)
         _run_traffic("mirage", env, base_url, count=502, seed=42)
         eval_mirage = _run_statguard(["evaluate", "--experiment-id", str(exp_id), "--env-key", SANDBOX_CLIENT_KEY, "--json"], env)

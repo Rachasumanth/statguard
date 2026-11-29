@@ -1,6 +1,7 @@
 # Environment & Flagsmith secret files (never commit real keys or tokens)
 .env
 .env.*
+.env.oss
 !.env.example
 flagsmith.env
 flagsmith.json
@@ -24,7 +25,8 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# Local sandbox runtime state & databases
+# Local StatGuard approval/snapshot state, sandbox runtime state & databases
+.statguard/
 sandbox/.state/
 *.sqlite3
 *.db

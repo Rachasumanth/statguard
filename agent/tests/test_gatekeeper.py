@@ -1,7 +1,8 @@
-"""Unit tests for StatGuard Bayesian Gatekeeper (Gates 1-4 and sample-size estimator)."""
+"""Unit tests for StatGuard Bayesian Gatekeeper (Gates 1-4, canonical mirage, and OSS fallback)."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -23,10 +24,12 @@ def _make_payloads(
     guard_control: dict[str, Any] | None = None,
     guard_variant: dict[str, Any] | None = None,
     guard_inference: dict[str, Any] | None = None,
+    goal_aggregation: str = "occurrence",
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     experiment = {
         "id": 1,
         "name": "Workspace Onboarding Mode Test",
+        "hypothesis": "Preloaded starter lifts first_run_completed without hurting guardrails",
         "status": "running",
         "feature": 10,
         "metrics": [
@@ -46,7 +49,7 @@ def _make_payloads(
         {
             "id": 1,
             "name": "First Run Completed",
-            "aggregation": "occurrence",
+            "aggregation": goal_aggregation,
             "direction": "up",
             "definition": {"version": 1, "event": "first_run_completed"},
         },
@@ -102,7 +105,7 @@ def _make_payloads(
                             "control": goal_control,
                             "preloaded_starter": goal_variant,
                         },
-                        "inference": {"preloaded_starter": goal_inference},
+                        "inference": {"preloaded_starter": goal_inference} if goal_inference is not None else None,
                     },
                     {
                         "metric_id": 2,
@@ -137,7 +140,7 @@ def test_gate_1_blocks_srm() -> None:
     assert "Sample Ratio Mismatch" in report.reasons[0]
 
 
-def test_gate_2_blocks_low_n_low_conversions_and_null_inference() -> None:
+def test_gate_2_blocks_low_n_low_conversions_and_missing_variance() -> None:
     # Case A: n < 50
     exp, res, cat, feat = _make_payloads(
         srm_p_value=None,
@@ -171,14 +174,15 @@ def test_gate_2_blocks_low_n_low_conversions_and_null_inference() -> None:
     )
     assert report_sum.verdict == Verdict.BLOCKED_COLLECTING_DATA
 
-    # Case C: inference is None even with counts >= 50 and sum >= 5
+    # Case C: non-occurrence metric with inference=None and missing sum_squares -> still BLOCKED_COLLECTING_DATA
     exp, res, cat, feat = _make_payloads(
         srm_p_value=0.81,
-        goal_control={"n": 80, "sum": 20.0},
-        goal_variant={"n": 80, "sum": 24.0},
+        goal_control={"n": 80, "sum": 200.0},
+        goal_variant={"n": 80, "sum": 240.0},
         goal_inference=None,
         guard_control={"n": 80, "sum": 8.0},
         guard_variant={"n": 80, "sum": 8.0},
+        goal_aggregation="sum",
     )
     report_inf = evaluate_experiment_payload(
         experiment=exp,
@@ -190,18 +194,25 @@ def test_gate_2_blocks_low_n_low_conversions_and_null_inference() -> None:
 
 
 def test_gate_3_catches_bayesian_mirage_and_estimates_sample_size() -> None:
+    """Canonical mirage run (259 vs 243, 81 vs 85 conversions, 23 vs 13 guardrails)."""
     exp, res, cat, feat = _make_payloads(
-        srm_p_value=0.72,
-        goal_control={"n": 247, "sum": 75.0},
-        goal_variant={"n": 255, "sum": 89.0},
+        srm_p_value=0.475156,
+        goal_control={"n": 259, "sum": 81.0, "sum_squares": 81.0},
+        goal_variant={"n": 243, "sum": 85.0, "sum_squares": 85.0},
         goal_inference={
-            "lift": 0.1494,
-            "ci_low": -0.141,
-            "ci_high": 0.44,
-            "chance_to_win": 0.842,
+            "lift": 0.118478,
+            "ci_low": -0.160529,
+            "ci_high": 0.397485,
+            "chance_to_win": 0.797375,
         },
-        guard_control={"n": 247, "sum": 20.0},
-        guard_variant={"n": 255, "sum": 20.0},
+        guard_control={"n": 259, "sum": 23.0, "sum_squares": 23.0},
+        guard_variant={"n": 243, "sum": 13.0, "sum_squares": 13.0},
+        guard_inference={
+            "lift": -0.397567,
+            "ci_low": -0.794269,
+            "ci_high": -0.000864,
+            "chance_to_win": 0.975249,
+        },
     )
     report = evaluate_experiment_payload(
         experiment=exp,
@@ -213,13 +224,12 @@ def test_gate_3_catches_bayesian_mirage_and_estimates_sample_size() -> None:
     assert report.verdict == Verdict.BLOCKED_INCONCLUSIVE
     assert report.winning_variant == "preloaded_starter"
     assert report.winning_variant_id == 21
+    assert report.inference_source == "flagsmith_warehouse"
     assert len(report.goal_metrics) == 1
     goal = report.goal_metrics[0]
-    assert goal.additional_sessions_needed_per_arm is not None
-    assert 400 <= goal.additional_sessions_needed_per_arm <= 900
-    assert "84.2%" in report.reasons[0]
+    assert goal.additional_sessions_needed_per_arm == 1141
+    assert "79.7%" in report.reasons[0]
 
-    # Exact CONTRACTS.md Section 5.4 keys check
     serialized = report.to_dict()
     assert set(serialized.keys()) == {
         "experiment_id",
@@ -228,6 +238,7 @@ def test_gate_3_catches_bayesian_mirage_and_estimates_sample_size() -> None:
         "srm_p_value",
         "winning_variant",
         "winning_variant_id",
+        "inference_source",
         "goal_metrics",
         "guardrail_metrics",
         "reasons",
@@ -305,7 +316,7 @@ def test_ship_ready_when_all_four_gates_pass_with_429_refresh_fallback(tmp_path:
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path == "/api/v1/environments/fs_sandbox_client_key/":
-            return httpx.Response(200, json={"id": 1, "project": 1, "api_key": "fs_sandbox_client_key"})
+            return httpx.Response(200, json={"id": 1, "name": "Development", "project": 1, "api_key": "fs_sandbox_client_key"})
         if path == "/api/v1/environments/fs_sandbox_client_key/experiments/1/":
             return httpx.Response(200, json=exp)
         if path == "/api/v1/environments/fs_sandbox_client_key/experiment-metrics/":

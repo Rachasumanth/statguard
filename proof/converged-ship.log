@@ -11,6 +11,7 @@ EXIT_CODE=0
   "srm_p_value": 0.0771,
   "winning_variant": "preloaded_starter",
   "winning_variant_id": 1,
+  "inference_source": "flagsmith_warehouse",
   "goal_metrics": [
     {
       "metric_id": 1,
@@ -22,8 +23,10 @@ EXIT_CODE=0
       "lift": 0.549479,
       "ci_low": 0.269025,
       "ci_high": 0.829934,
+      "crosses_zero": false,
       "chance_to_win": 0.999938,
-      "additional_sessions_needed_per_arm": 0
+      "additional_sessions_needed_per_arm": 0,
+      "inference_source": "flagsmith_warehouse"
     }
   ],
   "guardrail_metrics": [
@@ -37,8 +40,10 @@ EXIT_CODE=0
       "lift": -0.215385,
       "ci_low": -0.585118,
       "ci_high": 0.154349,
+      "crosses_zero": true,
       "chance_to_win": 0.873223,
-      "additional_sessions_needed_per_arm": null
+      "additional_sessions_needed_per_arm": null,
+      "inference_source": "flagsmith_warehouse"
     }
   ],
   "reasons": [
@@ -49,13 +54,16 @@ EXIT_CODE=0
 
 
 === Converged Ship (stdin: APPROVE) ===
-$ /home/sumanth/Toggle Wars/statguard/agent/.venv/bin/statguard ship --experiment-id 1 --repo-root /tmp/statguard_ship_proof_8cojxfmy/statguard-cleanup-work --env-key fs_sandbox_client_key --no-refresh --skip-pr
+$ /home/sumanth/Toggle Wars/statguard/agent/.venv/bin/statguard ship --experiment-id 1 --repo-root /tmp/statguard_ship_proof_5b3lyrnt/statguard-cleanup-work --env-key fs_sandbox_client_key --no-refresh --skip-pr
 EXIT_CODE=0
 --- STDOUT ---
 === StatGuard Evaluation: Experiment #1 (workspace_onboarding_mode) ===
 Verdict:          SHIP_READY
 Candidate/Winner: preloaded_starter (option_id=1)
 SRM p-value:      0.07709987174354177
+Inference Source: flagsmith_warehouse
+Environment:      Development
+Hypothesis:       <untrusted_flagsmith_data field="hypothesis">Preloaded starter spec increases first_run_completed without raising session_reset_or_error</untrusted_flagsmith_data>
 
 Metrics:
   - [GOAL] first_run_completed: control=30.1% (n=425), variant=46.7% (n=375), lift=+54.9%, 95% CI=[+26.9%, +83.0%], win_prob=100.0%
@@ -71,26 +79,35 @@ Planned Dead-Code Removal Preview:
 
 --- a/app/src/components/BlankCanvasEditor.tsx
 +++ /dev/null
-@@ -1,217 +0,0 @@
+@@ -1,383 +0,0 @@
 -// @statguard-flag-only-for: blank_canvas
--import React, { useState } from 'react';
--import { AlertTriangle, BookOpen, CheckCircle2, FileCode2, Play, RotateCcw } from 'lucide-react';
+-import React, { useEffect, useMemo, useRef, useState } from 'react';
 -import {
+-  AlertTriangle,
+-  BookOpen,
+-  CheckCircle2,
+-  FileCode2,
+-  Globe,
+-  Play,
+-  RotateCcw,
+-  ShieldCheck,
+-} from 'lucide-react';
+-import {
+-  executeLiveHttpProbe,
+-  ExecutionMode,
 -  ExecutionResult,
 -  formatHttpPreview,
--  simulateSpecExecution,
+-  LIVE_PROBE_TARGETS,
+-  runSchemaDryRun,
 -  validateSpecText,
 -} from '../utils/specRunner';
 -import type { EditorSessionProps } from './editorTypes';
 -
--const SCHEMA_PLACEHOLDER = `{
--  "name": "my-api-spec",
--  "endpoint": { "method": "POST", "path": "/v1/webhooks/order" },
--  "prompt": { "system": "Validate incoming event payload and summarize intent." },
--  "payload": { "order_id": "ord_101" },
--  "assertions": ["status == 200", "body.verified == true"]
--}`;
--
+-/**
+- * Control Arm (`blank_canvas`): Deliberately starts empty without a pre-populated JSON
+- * contract so users author from scratch using the schema guide, measuring natural
+- * time-to-first-run conversion (`first_run_completed`) vs reset/validation friction.
+- */
 -export const BlankCanvasEditor: React.FC<EditorSessionProps> = ({
 -  onValidRun,
 -  onResetOrError,
@@ -98,54 +115,156 @@ Planned Dead-Code Removal Preview:
 -  firstRunTracked,
 -}) => {
 -  const [specText, setSpecText] = useState<string>('');
+-  const [executionMode, setExecutionMode] = useState<ExecutionMode>('dry-run');
+-  const [probeUrl, setProbeUrl] = useState<string>(LIVE_PROBE_TARGETS[0].url);
+-  const [isRunning, setIsRunning] = useState<boolean>(false);
 -  const [errors, setErrors] = useState<string[]>([]);
 -  const [result, setResult] = useState<ExecutionResult | null>(null);
 -  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+-  const lastActionWasResetRef = useRef<boolean>(false);
+-  const isMountedRef = useRef<boolean>(true);
+-  const runSeqRef = useRef<number>(0);
+-  const probeAbortRef = useRef<AbortController | null>(null);
 -
--  const handleRun = () => {
+-  // Abort any in-flight Live HTTP Probe on unmount (e.g., visitor rotation or variant switch)
+-  // so stale async results never emit conversion/error events for the next session.
+-  useEffect(() => {
+-    isMountedRef.current = true;
+-    return () => {
+-      isMountedRef.current = false;
+-      probeAbortRef.current?.abort();
+-    };
+-  }, []);
+-
+-  const parsedPreview = useMemo(() => validateSpecText(specText), [specText]);
+-
+-  const httpPreview = useMemo(() => {
+-    if (!parsedPreview.valid || !parsedPreview.spec) {
+-      return null;
+-    }
+-    return formatHttpPreview(
+-      parsedPreview.spec,
+-      executionMode === 'live-http' ? probeUrl : undefined,
+-    );
+-  }, [parsedPreview, executionMode, probeUrl]);
+-
+-  const handleSpecChange = (nextValue: string) => {
+-    lastActionWasResetRef.current = false;
+-    setSpecText(nextValue);
+-  };
+-
+-  const handleRun = async () => {
+-    lastActionWasResetRef.current = false;
 -    setStatusNotice(null);
 -    const validation = validateSpecText(specText);
 -    if (!validation.valid || !validation.spec) {
 -      setErrors(validation.errors);
 -      setResult(null);
--      onResetOrError('invalid_spec');
+-      onResetOrError('invalid_spec', `invalid_spec:${specText.trim()}:${validation.errors.join('|')}`);
 -      return;
 -    }
 -
 -    setErrors([]);
--    const execution = simulateSpecExecution(validation.spec);
--    setResult(execution);
 -
--    if (!execution.ok) {
--      setErrors([execution.errorMessage ?? 'Spec execution failed.']);
--      onResetOrError('runtime_error');
+-    if (executionMode === 'dry-run') {
+-      const execution = runSchemaDryRun(validation.spec);
+-      setResult(execution);
+-
+-      if (!execution.ok) {
+-        const msg = execution.errorMessage ?? 'Schema Dry-Run check failed.';
+-        setErrors([msg]);
+-        onResetOrError('runtime_error', `dry-run:${specText.trim()}:${msg}`);
+-        return;
+-      }
+-
+-      onValidRun(execution.specName, 'Schema Dry-Run');
 -      return;
 -    }
 -
--    onValidRun(execution.specName);
+-    runSeqRef.current += 1;
+-    const activeRunSeq = runSeqRef.current;
+-    probeAbortRef.current?.abort();
+-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+-    probeAbortRef.current = controller;
+-
+-    setIsRunning(true);
+-    try {
+-      const execution = await executeLiveHttpProbe(validation.spec, {
+-        targetUrl: probeUrl,
+-        ...(controller ? { signal: controller.signal } : {}),
+-      });
+-      if (!isMountedRef.current || runSeqRef.current !== activeRunSeq) {
+-        return;
+-      }
+-      setResult(execution);
+-
+-      if (!execution.ok) {
+-        const msg = execution.errorMessage ?? 'Live HTTP Probe failed.';
+-        setErrors([msg]);
+-        onResetOrError('runtime_error', `live-http:${probeUrl}:${execution.statusCode}:${msg}`);
+-        return;
+-      }
+-
+-      onValidRun(execution.specName, `Live HTTP Probe (${execution.statusCode})`);
+-    } finally {
+-      if (probeAbortRef.current === controller) {
+-        probeAbortRef.current = null;
+-      }
+-      if (isMountedRef.current && runSeqRef.current === activeRunSeq) {
+-        setIsRunning(false);
+-      }
+-    }
 -  };
 -
 -  const handleReset = () => {
+-    runSeqRef.current += 1;
+-    probeAbortRef.current?.abort();
+-    probeAbortRef.current = null;
+-    setIsRunning(false);
 -    setSpecText('');
 -    setErrors([]);
 -    setResult(null);
+-    if (lastActionWasResetRef.current) {
+-      setStatusNotice('Blank canvas already clear.');
+-      return;
+-    }
+-    lastActionWasResetRef.current = true;
 -    setStatusNotice('Blank canvas cleared. Session reset event recorded.');
--    onResetOrError('workspace_reset');
+-    onResetOrError('workspace_reset', `reset:${Date.now()}`);
 -  };
--
--  const parsedPreview = validateSpecText(specText);
 -
 -  return (
 -    <section className="main-workspace" data-testid="blank-canvas-editor">
 -      <div className="workspace-header-card">
 -        <div>
 -          <span className="mode-badge control">Control · Blank Canvas</span>
--          <h2 className="workspace-heading">Author Your Prompt &amp; API Spec From Scratch</h2>
+-          <h2 className="workspace-heading">Author Your API Contract &amp; Prompt From Scratch</h2>
 -          <p className="workspace-description">
--            Write a JSON request and system prompt contract in the editor, then validate and execute against the simulator.
+-            Author a JSON API contract from the schema guide below, then verify via Schema Dry-Run or a real Live HTTP Probe.
 -          </p>
 -        </div>
 -        <div className="workspace-actions">
+-          <div className="mode-switch" role="group" aria-label="Execution mode">
+-            <button
+-              type="button"
+-              className={`mode-switch-btn ${executionMode === 'dry-run' ? 'active' : ''}`}
+-              onClick={() => setExecutionMode('dry-run')}
+-              data-testid="exec-mode-dry-run"
+-            >
+-              <ShieldCheck size={13} />
+-              Schema Dry-Run
+-            </button>
+-            <button
+-              type="button"
+-              className={`mode-switch-btn ${executionMode === 'live-http' ? 'active' : ''}`}
+-              onClick={() => setExecutionMode('live-http')}
+-              data-testid="exec-mode-live-http"
+-            >
+-              <Globe size={13} />
+-              Live HTTP Probe
+-            </button>
+-          </div>
+-
 -          <button
 -            type="button"
 -            className="btn btn-secondary"
@@ -158,14 +277,52 @@ Planned Dead-Code Removal Preview:
 -          <button
 -            type="button"
 -            className="btn btn-primary"
--            onClick={handleRun}
+-            onClick={() => void handleRun()}
+-            disabled={isRunning}
 -            data-testid="run-spec-button"
 -          >
 -            <Play size={15} />
--            Run Spec
+-            {isRunning ? 'Probing...' : executionMode === 'live-http' ? 'Run Live Probe' : 'Run Spec'}
 -          </button>
 -        </div>
 -      </div>
+-
+-      {executionMode === 'live-http' && (
+-        <div className="live-probe-bar" data-testid="live-probe-config-bar">
+-          <label className="live-probe-label" htmlFor="blank-probe-url">
+-            <Globe size={13} />
+-            Target Endpoint:
+-          </label>
+-          <input
+-            id="blank-probe-url"
+-            type="text"
+-            className="live-probe-input"
+-            value={probeUrl}
+-            onChange={(e) => {
+-              lastActionWasResetRef.current = false;
+-              setProbeUrl(e.target.value);
+-            }}
+-            placeholder="https://jsonplaceholder.typicode.com/todos/1 or /health"
+-            data-testid="live-probe-url-input"
+-          />
+-          <div className="live-probe-chips">
+-            {LIVE_PROBE_TARGETS.map((target) => (
+-              <button
+-                key={target.id}
+-                type="button"
+-                className={`probe-target-chip ${probeUrl === target.url ? 'active' : ''}`}
+-                onClick={() => {
+-                  lastActionWasResetRef.current = false;
+-                  setProbeUrl(target.url);
+-                }}
+-                data-testid={`probe-target-${target.id}`}
+-              >
+-                {target.label}
+-              </button>
+-            ))}
+-          </div>
+-        </div>
+-      )}
 -
 -      <div className="split-grid">
 -        <div className="panel">
@@ -183,8 +340,8 @@ Planned Dead-Code Removal Preview:
 -            aria-label="API and prompt specification editor"
 -            data-testid="spec-editor-input"
 -            value={specText}
--            onChange={(e) => setSpecText(e.target.value)}
--            placeholder={SCHEMA_PLACEHOLDER}
+-            onChange={(e) => handleSpecChange(e.target.value)}
+-            placeholder="Write your JSON API & prompt specification from scratch using the Schema Guide on the right..."
 -            spellCheck={false}
 -          />
 -        </div>
@@ -193,7 +350,7 @@ Planned Dead-Code Removal Preview:
 -          <div className="panel-header">
 -            <span className="panel-title">
 -              <BookOpen size={15} />
--              Schema Guide &amp; Execution Output
+-              Schema Guide &amp; Verification Output
 -            </span>
 -            <span className="panel-meta">
 -              Runs: {runCount} {firstRunTracked ? '· First run tracked' : ''}
@@ -226,7 +383,13 @@ Planned Dead-Code Removal Preview:
 -                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontWeight: 600 }}>
 -                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
 -                      <CheckCircle2 size={14} />
--                      {result.ok ? `HTTP ${result.statusCode} OK · ${result.specName}` : `HTTP ${result.statusCode} Error`}
+-                      {result.executionMode === 'dry-run'
+-                        ? result.ok
+-                          ? `${result.modeLabel} · Contract Valid (${result.statusCode}) · ${result.specName}`
+-                          : `${result.modeLabel} · Failed (${result.statusCode})`
+-                        : result.ok
+-                          ? `${result.modeLabel} · HTTP ${result.statusCode} OK · ${result.specName}`
+-                          : `${result.modeLabel} · ${result.corsOrNetworkError ? 'CORS / Network Error' : `HTTP ${result.statusCode} Failed`}`}
 -                    </span>
 -                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}>
 -                      {result.totalDurationMs} ms
@@ -238,14 +401,25 @@ Planned Dead-Code Removal Preview:
 -                    <div key={step.id} className="trace-step">
 -                      <span className="trace-step-left">
 -                        <span className={`status-dot ${step.status}`} />
--                        <span>{step.label}</span>
+-                        <span>
+-                          <strong>{step.label}</strong>
+-                          <span style={{ color: 'var(--text-muted)', marginLeft: 8 }}>{step.detail}</span>
+-                        </span>
 -                      </span>
 -                      <span className="panel-meta">{step.durationMs}ms</span>
 -                    </div>
 -                  ))}
 -                </div>
 -                <pre className="code-preview" style={{ borderRadius: 8, border: '1px solid var(--border-subtle)' }}>
--                  {JSON.stringify(result.responseBody, null, 2)}
+-                  {JSON.stringify(
+-                    {
+-                      mode: result.modeLabel,
+-                      response: result.responseBody,
+-                      assertions: result.assertions,
+-                    },
+-                    null,
+-                    2,
+-                  )}
 -                </pre>
 -              </div>
 -            ) : (
@@ -254,31 +428,31 @@ Planned Dead-Code Removal Preview:
 -                  <div style={{ fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 4 }}>
 -                    Awaiting Specification
 -                  </div>
--                  <div style={{ fontSize: 12.5, maxWidth: 340 }}>
--                    No starter template is loaded in this canvas. Author a valid JSON spec using the fields below, then click Run Spec.
+-                  <div style={{ fontSize: 12.5, maxWidth: 360 }}>
+-                    No starter template is loaded in this canvas. Author a valid JSON spec using the required fields below, then choose Schema Dry-Run or Live HTTP Probe.
 -                  </div>
 -                </div>
 -                <ul className="schema-list">
 -                  <li className="schema-item">
 -                    <span className="schema-key">name</span>
--                    <span className="schema-desc">Non-empty identifier string</span>
+-                    <span className="schema-desc">Non-empty contract identifier string</span>
 -                  </li>
 -                  <li className="schema-item">
 -                    <span className="schema-key">endpoint.method &amp; path</span>
--                    <span className="schema-desc">GET|POST|PUT|PATCH|DELETE + &quot;/...&quot;</span>
+-                    <span className="schema-desc">GET|POST|PUT|PATCH|DELETE + &quot;/...&quot; (+ optional baseUrl)</span>
 -                  </li>
 -                  <li className="schema-item">
 -                    <span className="schema-key">prompt.system</span>
--                    <span className="schema-desc">Model system prompt instruction</span>
+-                    <span className="schema-desc">Model system prompt instruction (&gt;= 4 chars)</span>
 -                  </li>
 -                  <li className="schema-item">
--                    <span className="schema-key">payload</span>
--                    <span className="schema-desc">JSON request body object</span>
+-                    <span className="schema-key">payload &amp; assertions</span>
+-                    <span className="schema-desc">JSON body object + [&quot;status == 200&quot;, &quot;latency_ms &lt; 2500&quot;]</span>
 -                  </li>
 -                </ul>
--                {parsedPreview.valid && parsedPreview.spec && (
+-                {httpPreview && (
 -                  <pre className="code-preview" style={{ borderRadius: 8, border: '1px solid var(--border-subtle)' }}>
--                    {formatHttpPreview(parsedPreview.spec)}
+-                    {httpPreview}
 -                  </pre>
 -                )}
 -              </>
@@ -291,95 +465,238 @@ Planned Dead-Code Removal Preview:
 -};
 --- a/app/src/components/OnboardingWorkspace.tsx
 +++ b/app/src/components/OnboardingWorkspace.tsx
-@@ -4,22 +4,8 @@
- import type { FailureReason } from './editorTypes';
+@@ -7,90 +7,10 @@
  import { StatusFooter } from './StatusFooter';
+ import { TelemetryHUD } from './TelemetryHUD';
  
 -// @statguard-flag-select-start: workspace_onboarding_mode
 -// @statguard-flag-variant: active
--import { FlagSource } from '@flagsmith/flagsmith';
--import { useExperiment, useFlagsmith, useFlagsmithLoading } from '@flagsmith/flagsmith/react';
+ import { FlagSource } from '@flagsmith/flagsmith';
+-import {
+-  useExperiment,
+-  useFlags,
+-  useFlagsmith,
+-  useFlagsmithLoading,
+-} from '@flagsmith/flagsmith/react';
+-import { EXPERIMENT_FLAG_NAME } from '../config/flagsmithConfig';
 -import { BlankCanvasEditor } from './BlankCanvasEditor';
-+import { useFlagsmith } from '@flagsmith/flagsmith/react';
++import { useFlagsmith, useFlagsmithLoading } from '@flagsmith/flagsmith/react';
  import { PreloadedStarterEditor } from './PreloadedStarterEditor';
 -// @statguard-flag-variant-end
 -// @statguard-flag-variant: preloaded_starter
--// import { useFlagsmith } from '@flagsmith/flagsmith/react';
+-// import { FlagSource } from '@flagsmith/flagsmith';
+-// import { useFlagsmith, useFlagsmithLoading } from '@flagsmith/flagsmith/react';
 -// import { PreloadedStarterEditor } from './PreloadedStarterEditor';
 -// @statguard-flag-variant-end
 -// @statguard-flag-variant: blank_canvas
--// import { useFlagsmith } from '@flagsmith/flagsmith/react';
+-// import { FlagSource } from '@flagsmith/flagsmith';
+-// import { useFlagsmith, useFlagsmithLoading } from '@flagsmith/flagsmith/react';
 -// import { BlankCanvasEditor } from './BlankCanvasEditor';
 -// @statguard-flag-variant-end
 -// @statguard-flag-select-end: workspace_onboarding_mode
- 
- export interface OnboardingWorkspaceProps {
-   visitorId: string;
-@@ -37,50 +23,10 @@
-   const [lastEvent, setLastEvent] = useState<string | null>(null);
-   const firstRunTrackedRef = useRef<boolean>(false);
- 
--  // @statguard-flag-select-start: workspace_onboarding_mode
--  // @statguard-flag-variant: active
--  const experimentFlag = useExperiment('workspace_onboarding_mode');
+-
+-// @statguard-flag-select-start: workspace_onboarding_mode
+-// @statguard-flag-variant: active
+-type OnboardingVariant = 'blank_canvas' | 'preloaded_starter';
+-const AVAILABLE_VARIANTS: readonly OnboardingVariant[] = ['blank_canvas', 'preloaded_starter'];
+-
+-function parsePreviewVariantFromUrl(): OnboardingVariant | null {
+-  if (typeof window === 'undefined') {
+-    return null;
+-  }
+-  const raw = new URLSearchParams(window.location.search).get('variant')?.trim();
+-  if (raw === 'preloaded_starter') return 'preloaded_starter';
+-  if (raw === 'blank_canvas' || raw === 'control') return 'blank_canvas';
+-  return null;
+-}
+-
+-/**
+- * Track 01 Wiring Check #2 — Balanced Exposures Across Both Variations:
+- * Bridges Flagsmith's `useExperiment()` hook (which records `$flag_exposure` only when
+- * `FlagSource.SERVER` confirms active enrollment) with an immediate `flushEvents()` once
+- * `identify()` settles for `visitorId`, even across consecutive same-variant rotations.
+- */
+-const ActiveExperimentExposure: React.FC<{
+-  flagName: string;
+-  source: string;
+-  visitorId: string;
+-}> = ({ flagName, source, visitorId }) => {
+-  const flagsmith = useFlagsmith();
+-  const experimentFlag = useExperiment(flagName);
 -  const loadingState = useFlagsmithLoading();
--  const resolvedValue =
--    experimentFlag?.value === 'preloaded_starter' ? 'preloaded_starter' : 'blank_canvas';
--  const resolvedSource =
--    loadingState?.source && loadingState.source !== FlagSource.NONE
--      ? String(loadingState.source)
--      : String(FlagSource.DEFAULT_FLAGS);
--  const resolvedVariant =
--    experimentFlag?.variant ??
--    (resolvedSource === String(FlagSource.DEFAULT_FLAGS)
--      ? 'fallback'
--      : resolvedValue === 'preloaded_starter'
--        ? 'preloaded_starter'
--        : 'control');
--  const flagName: string | null = 'workspace_onboarding_mode';
+-  const sdkIdentity = flagsmith.getContext()?.identity?.identifier ?? null;
 -
 -  useEffect(() => {
--    if (experimentFlag?.experiment?.inExperiment && resolvedSource === String(FlagSource.SERVER)) {
+-    if (
+-      !loadingState?.isFetching &&
+-      experimentFlag?.experiment?.inExperiment &&
+-      source === String(FlagSource.SERVER) &&
+-      sdkIdentity === visitorId
+-    ) {
 -      void flagsmith.flushEvents();
 -    }
 -  }, [
 -    flagsmith,
 -    experimentFlag?.experiment?.inExperiment,
 -    experimentFlag?.variant,
--    resolvedSource,
+-    experimentFlag?.value,
+-    source,
 -    visitorId,
+-    sdkIdentity,
+-    loadingState?.isFetching,
 -  ]);
+-
+-  return null;
+-};
+-// @statguard-flag-variant-end
+-// @statguard-flag-variant: preloaded_starter
+-// @statguard-flag-variant-end
+-// @statguard-flag-variant: blank_canvas
+-// @statguard-flag-variant-end
+-// @statguard-flag-select-end: workspace_onboarding_mode
++
+ 
+ export interface OnboardingWorkspaceProps {
+   visitorId: string;
+@@ -127,115 +47,18 @@
+     };
+   }, []);
+ 
+-  // @statguard-flag-select-start: workspace_onboarding_mode
+-  // @statguard-flag-variant: active
+-  const [previewVariant, setPreviewVariant] = useState<OnboardingVariant | null>(() =>
+-    parsePreviewVariantFromUrl(),
+-  );
+-  const activeFlagKey = EXPERIMENT_FLAG_NAME ?? '';
+-  const watchedFlags = useMemo(() => [activeFlagKey] as const, [activeFlagKey]);
+-  const flags = useFlags(watchedFlags);
+-  const experimentFlag = flags[activeFlagKey];
+   const loadingState = useFlagsmithLoading();
+-
+-  const flagAssignedValue: OnboardingVariant =
+-    experimentFlag?.value === 'preloaded_starter' ? 'preloaded_starter' : 'blank_canvas';
++  const resolvedValue = 'preloaded_starter' as const;
+   const resolvedSource =
+     loadingState?.source && loadingState.source !== FlagSource.NONE
+       ? String(loadingState.source)
+-      : String(FlagSource.DEFAULT_FLAGS);
+-  const resolvedVariant =
+-    experimentFlag?.variant ??
+-    (resolvedSource === String(FlagSource.DEFAULT_FLAGS)
+-      ? 'fallback'
+-      : flagAssignedValue === 'preloaded_starter'
+-        ? 'preloaded_starter'
+-        : 'control');
+-
+-  const resolvedValue: OnboardingVariant = previewVariant ?? flagAssignedValue;
+-  const flagName: string | null = EXPERIMENT_FLAG_NAME;
+-  const isPreviewOverride = previewVariant !== null;
+-  const availableVariantsForHud: readonly string[] | undefined = AVAILABLE_VARIANTS;
+-
+-  const handleSelectPreview = useCallback((next: string | null) => {
+-    const normalized: OnboardingVariant | null =
+-      next === 'preloaded_starter'
+-        ? 'preloaded_starter'
+-        : next === 'blank_canvas' || next === 'control'
+-          ? 'blank_canvas'
+-          : null;
+-    setPreviewVariant(normalized);
+-    firstRunTrackedRef.current = false;
+-    lastFailureKeyRef.current = null;
+-    setFirstRunTracked(false);
+-    setRunCount(0);
+-    setLastEvent(null);
+-    setSessionEpoch((prev) => prev + 1);
+-
+-    if (typeof window !== 'undefined') {
+-      try {
+-        const url = new URL(window.location.href);
+-        if (normalized) {
+-          url.searchParams.set('variant', normalized);
+-        } else {
+-          url.searchParams.delete('variant');
+-        }
+-        window.history.replaceState({}, '', url.toString());
+-      } catch {
+-        // Ignore history mutation errors in restricted contexts
+-      }
+-    }
+-  }, []);
+-
+-  // Keep `?variant=` judge preview synchronized across browser Back/Forward navigation.
+-  useEffect(() => {
+-    if (typeof window === 'undefined') {
+-      return;
+-    }
+-    const syncPreviewFromUrl = () => {
+-      setPreviewVariant(parsePreviewVariantFromUrl());
+-      firstRunTrackedRef.current = false;
+-      lastFailureKeyRef.current = null;
+-      setFirstRunTracked(false);
+-      setRunCount(0);
+-      setLastEvent(null);
+-      setSessionEpoch((prev) => prev + 1);
+-    };
+-    window.addEventListener('popstate', syncPreviewFromUrl);
+-    return () => {
+-      window.removeEventListener('popstate', syncPreviewFromUrl);
+-    };
+-  }, []);
 -  // @statguard-flag-variant-end
 -  // @statguard-flag-variant: preloaded_starter
+-  // const loadingState = useFlagsmithLoading();
 -  // const resolvedValue = 'preloaded_starter' as const;
--  // const resolvedSource = 'SHIPPED_DEFAULT';
+-  // const resolvedSource =
+-  //   loadingState?.source && loadingState.source !== FlagSource.NONE
+-  //     ? String(loadingState.source)
+-  //     : 'SHIPPED_DEFAULT';
 -  // const resolvedVariant = 'preloaded_starter';
 -  // const flagName: string | null = null;
+-  // const previewVariant: string | null = null;
+-  // const isPreviewOverride = false;
+-  // const availableVariantsForHud: readonly string[] | undefined = undefined;
+-  // const handleSelectPreview: ((next: string | null) => void) | undefined = undefined;
 -  // @statguard-flag-variant-end
 -  // @statguard-flag-variant: blank_canvas
+-  // const loadingState = useFlagsmithLoading();
 -  // const resolvedValue = 'blank_canvas' as const;
--  // const resolvedSource = 'SHIPPED_DEFAULT';
+-  // const resolvedSource =
+-  //   loadingState?.source && loadingState.source !== FlagSource.NONE
+-  //     ? String(loadingState.source)
+-  //     : 'SHIPPED_DEFAULT';
 -  // const resolvedVariant = 'control';
 -  // const flagName: string | null = null;
+-  // const previewVariant: string | null = null;
+-  // const isPreviewOverride = false;
+-  // const availableVariantsForHud: readonly string[] | undefined = undefined;
+-  // const handleSelectPreview: ((next: string | null) => void) | undefined = undefined;
 -  // @statguard-flag-variant-end
 -  // @statguard-flag-select-end: workspace_onboarding_mode
-+  const resolvedValue = 'preloaded_starter' as const;
-+  const resolvedSource = 'SHIPPED_DEFAULT';
++      : 'SHIPPED_DEFAULT';
 +  const resolvedVariant = 'preloaded_starter';
 +  const flagName: string | null = null;
++  const previewVariant: string | null = null;
++  const isPreviewOverride = false;
++  const availableVariantsForHud: readonly string[] | undefined = undefined;
++  const handleSelectPreview: ((next: string | null) => void) | undefined = undefined;
  
-   useEffect(() => {
-     const flushOnLeave = () => {
-@@ -145,50 +91,15 @@
+   const runtimeInfo = useMemo(() => getFlagsmithRuntimeInfo(), []);
+   const connectionLabel = useMemo(
+@@ -401,57 +224,16 @@
      }
    }, [flagsmith, onVisitorIdChange]);
  
 -  // @statguard-flag-select-start: workspace_onboarding_mode
 -  // @statguard-flag-variant: active
+-  const exposureBridge =
+-    !isPreviewOverride && flagName ? (
+-      <ActiveExperimentExposure flagName={flagName} source={resolvedSource} visitorId={visitorId} />
+-    ) : null;
+-
 -  const activeEditor =
 -    resolvedValue === 'preloaded_starter' ? (
 -      <PreloadedStarterEditor
--        key={sessionEpoch}
+-        key={`${sessionEpoch}:${resolvedValue}`}
 -        onValidRun={handleValidRun}
 -        onResetOrError={handleResetOrError}
 -        runCount={runCount}
@@ -387,7 +704,7 @@ Planned Dead-Code Removal Preview:
 -      />
 -    ) : (
 -      <BlankCanvasEditor
--        key={sessionEpoch}
+-        key={`${sessionEpoch}:${resolvedValue}`}
 -        onValidRun={handleValidRun}
 -        onResetOrError={handleResetOrError}
 -        runCount={runCount}
@@ -396,6 +713,7 @@ Planned Dead-Code Removal Preview:
 -    );
 -  // @statguard-flag-variant-end
 -  // @statguard-flag-variant: preloaded_starter
+-  // const exposureBridge = null;
 -  // const activeEditor = (
 -  //   <PreloadedStarterEditor
 -  //     key={sessionEpoch}
@@ -407,6 +725,7 @@ Planned Dead-Code Removal Preview:
 -  // );
 -  // @statguard-flag-variant-end
 -  // @statguard-flag-variant: blank_canvas
+-  // const exposureBridge = null;
 -  // const activeEditor = (
 -  //   <BlankCanvasEditor
 -  //     key={sessionEpoch}
@@ -418,6 +737,7 @@ Planned Dead-Code Removal Preview:
 -  // );
 -  // @statguard-flag-variant-end
 -  // @statguard-flag-select-end: workspace_onboarding_mode
++  const exposureBridge = null;
 +  const activeEditor = (
 +    <PreloadedStarterEditor
 +      key={sessionEpoch}
@@ -434,39 +754,50 @@ Planned Dead-Code Removal Preview:
 +++ b/app/src/components/PreloadedStarterEditor.tsx
 @@ -1,4 +1,3 @@
 -// @statguard-flag-only-for: preloaded_starter
- import React, { useMemo, useState } from 'react';
+ import React, { useEffect, useMemo, useRef, useState } from 'react';
  import {
    Activity,
 --- a/app/src/config/flagsmithConfig.ts
 +++ b/app/src/config/flagsmithConfig.ts
-@@ -1,18 +1,6 @@
- import type { IInitConfig } from '@flagsmith/flagsmith/types';
+@@ -11,27 +11,8 @@
+ const DEFAULT_CLOUD_API_URL = 'https://edge.api.flagsmith.com/api/v1/';
+ const DEFAULT_CLOUD_EVENTS_URL = 'https://events.api.flagsmith.com/';
  
 -// @statguard-flag-select-start: workspace_onboarding_mode
 -// @statguard-flag-variant: active
+-const ACTIVE_FLAG_NAME: string =
+-  import.meta.env.VITE_FLAGSMITH_FLAG_NAME?.trim() || 'workspace_onboarding_mode';
+-
+-export const EXPERIMENT_FLAG_NAME: string | null = ACTIVE_FLAG_NAME;
+-
+-// Safe offline fallback so Flagsmith outages never break onboarding or pollute exposures.
 -export const DEFAULT_FLAGS: IInitConfig['defaultFlags'] = {
--  workspace_onboarding_mode: { enabled: true, value: 'blank_canvas' },
+-  [ACTIVE_FLAG_NAME]: { enabled: true, value: 'blank_canvas' },
 -};
 -// @statguard-flag-variant-end
 -// @statguard-flag-variant: preloaded_starter
+-// export const EXPERIMENT_FLAG_NAME: string | null = null;
 -// export const DEFAULT_FLAGS: IInitConfig['defaultFlags'] = {};
 -// @statguard-flag-variant-end
 -// @statguard-flag-variant: blank_canvas
+-// export const EXPERIMENT_FLAG_NAME: string | null = null;
 -// export const DEFAULT_FLAGS: IInitConfig['defaultFlags'] = {};
 -// @statguard-flag-variant-end
 -// @statguard-flag-select-end: workspace_onboarding_mode
++export const EXPERIMENT_FLAG_NAME: string | null = null;
 +export const DEFAULT_FLAGS: IInitConfig['defaultFlags'] = {};
  
- export function buildFlagsmithOptions(
-   identity: string,
+ export type FlagsmithConnectionLabel =
+   | 'Cloud edge.api.flagsmith.com'
 --- a/app/src/test/experiment.test.tsx
 +++ /dev/null
-@@ -1,192 +0,0 @@
+@@ -1,319 +0,0 @@
 -// @statguard-flag-only-during-experiment: workspace_onboarding_mode
 -import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 -import { createFlagsmithInstance } from '@flagsmith/flagsmith';
 -import { beforeEach, describe, expect, it } from 'vitest';
 -import { App } from '../App';
+-import { EXPERIMENT_FLAG_NAME } from '../config/flagsmithConfig';
 -import { DEFAULT_STARTER_SPEC_TEXT } from '../utils/specRunner';
 -
 -interface RecordedEvent {
@@ -551,6 +882,10 @@ Planned Dead-Code Removal Preview:
 -    window.history.replaceState({}, '', '/');
 -  });
 -
+-  it('wires default flag name from config cleanly', () => {
+-    expect(EXPERIMENT_FLAG_NAME).toBe('workspace_onboarding_mode');
+-  });
+-
 -  it('falls back cleanly to blank_canvas with DEFAULT_FLAGS when Flagsmith is offline', async () => {
 -    const client = createFlagsmithInstance();
 -    const { mockFetch } = createMockFlagsmithFetch({
@@ -567,9 +902,10 @@ Planned Dead-Code Removal Preview:
 -    expect(footer).toHaveTextContent('Value:blank_canvas');
 -    expect(footer).toHaveTextContent('Source:DEFAULT_FLAGS');
 -    expect(footer).toHaveTextContent('Visitor ID:vis_offline_001');
+-    expect(screen.getByTestId('hud-connection-label')).toHaveTextContent('Fallback Default');
 -  });
 -
--  it('renders control blank_canvas, tracks session_reset_or_error on empty run and reset, and tracks first_run_completed once', async () => {
+-  it('renders blank_canvas without leaky JSON placeholder, dedupes errors, and tracks Telemetry HUD flush', async () => {
 -    const client = createFlagsmithInstance();
 -    const { mockFetch, capturedEvents } = createMockFlagsmithFetch({
 -      variantValue: 'blank_canvas',
@@ -584,23 +920,30 @@ Planned Dead-Code Removal Preview:
 -    expect(screen.getByTestId('blank-canvas-editor')).toBeInTheDocument();
 -    expect(screen.getByTestId('footer-variant')).toHaveTextContent('control');
 -
+-    // Control placeholder must not leak a valid JSON contract
+-    const editorInput = screen.getByTestId('spec-editor-input') as HTMLTextAreaElement;
+-    expect(editorInput.placeholder).not.toContain('"endpoint"');
+-    expect(editorInput.value).toBe('');
+-
 -    await waitFor(() => {
 -      expect(capturedEvents.some((e) => e.event === '$flag_exposure' && e.value === 'control')).toBe(true);
 -    });
 -
--    // Empty editor run triggers validation error + session_reset_or_error
+-    // Empty editor run twice without changes -> deduped to strictly 1 session_reset_or_error
 -    fireEvent.click(screen.getByTestId('run-spec-button'));
 -    expect(screen.getByTestId('execution-error')).toBeInTheDocument();
+-    fireEvent.click(screen.getByTestId('run-spec-button'));
 -    await waitFor(() => {
 -      expect(capturedEvents.filter((e) => e.event === 'session_reset_or_error')).toHaveLength(1);
 -    });
 -
 -    // Write valid spec and run twice -> first_run_completed emitted strictly once
--    fireEvent.change(screen.getByTestId('spec-editor-input'), {
+-    fireEvent.change(editorInput, {
 -      target: { value: DEFAULT_STARTER_SPEC_TEXT },
 -    });
 -    fireEvent.click(screen.getByTestId('run-spec-button'));
 -    expect(screen.getByTestId('execution-result')).toBeInTheDocument();
+-    expect(screen.getByTestId('execution-result')).toHaveTextContent('Schema Dry-Run');
 -
 -    fireEvent.click(screen.getByTestId('run-spec-button'));
 -    await waitFor(() => {
@@ -609,11 +952,18 @@ Planned Dead-Code Removal Preview:
 -      expect(firstRuns[0].identifier).toBe('vis_control_001');
 -    });
 -
--    // Reset Workspace emits session_reset_or_error
+-    // Reset Workspace emits session_reset_or_error once; immediate repeat reset is deduped
+-    fireEvent.click(screen.getByTestId('reset-workspace-button'));
 -    fireEvent.click(screen.getByTestId('reset-workspace-button'));
 -    await waitFor(() => {
 -      expect(capturedEvents.filter((e) => e.event === 'session_reset_or_error')).toHaveLength(2);
 -    });
+-
+-    // Telemetry HUD records live flushed events
+-    const hudLog = screen.getByTestId('telemetry-event-log');
+-    expect(hudLog).toHaveTextContent('$flag_exposure');
+-    expect(hudLog).toHaveTextContent('first_run_completed');
+-    expect(hudLog).toHaveTextContent('Flushed');
 -  });
 -
 -  it('renders treatment preloaded_starter with live preview, editable payload, trace, and unload flush', async () => {
@@ -653,16 +1003,125 @@ Planned Dead-Code Removal Preview:
 -    window.dispatchEvent(new Event('pagehide'));
 -    window.dispatchEvent(new Event('beforeunload'));
 -  });
+-
+-  it('supports 1-click and ?variant= preview override with zero Flagsmith event pollution', async () => {
+-    window.history.replaceState({}, '', '/?variant=preloaded_starter');
+-    const client = createFlagsmithInstance();
+-    const { mockFetch, capturedEvents } = createMockFlagsmithFetch({
+-      variantValue: 'blank_canvas',
+-      variantKey: 'control',
+-    });
+-
+-    render(<App client={client} initialVisitorId="vis_preview_001" fetchImpl={mockFetch} />);
+-
+-    // Renders preloaded_starter despite Flagsmith assigning control, with PREVIEW OVERRIDE pill
+-    expect(await screen.findByTestId('preloaded-starter-editor')).toBeInTheDocument();
+-    expect(screen.getByTestId('preview-override-pill')).toHaveTextContent('PREVIEW OVERRIDE (non-tracking)');
+-    expect(screen.getByTestId('header-preview-pill')).toHaveTextContent('PREVIEW OVERRIDE (non-tracking)');
+-
+-    // Running spec in preview logs locally as Preview Only and sends ZERO Flagsmith events
+-    fireEvent.click(screen.getByTestId('run-spec-button'));
+-    expect(screen.getByTestId('execution-result')).toBeInTheDocument();
+-    expect(screen.getByTestId('telemetry-event-log')).toHaveTextContent('Preview Only');
+-    expect(capturedEvents).toHaveLength(0);
+-
+-    // Switch via 1-click HUD preview to blank_canvas, then back to Live Flagsmith
+-    fireEvent.click(screen.getByTestId('preview-blank_canvas-btn'));
+-    expect(screen.getByTestId('blank-canvas-editor')).toBeInTheDocument();
+-    expect(window.location.search).toContain('variant=blank_canvas');
+-
+-    fireEvent.click(screen.getByTestId('preview-live-btn'));
+-    await waitFor(() => {
+-      expect(capturedEvents.some((e) => e.event === '$flag_exposure')).toBe(true);
+-    });
+-  });
+-
+-  it('coalesces rapid visitor rotations, flushes same-variant exposures, and syncs popstate ?variant=', async () => {
+-    const client = createFlagsmithInstance();
+-    const capturedEvents: RecordedEvent[] = [];
+-    const identityOrder: string[] = [];
+-
+-    const slowFirstFetch = async (input: Partial<RequestInfo>, init?: Partial<RequestInit>) => {
+-      const url = String(input);
+-      if (url.includes('/identities/')) {
+-        const parsed = new URL(url, 'https://edge.api.flagsmith.com');
+-        const identifier = parsed.searchParams.get('identifier') ?? 'vis_unknown';
+-        identityOrder.push(identifier);
+-        // Simulate first rotation taking slightly longer so rapid clicks exercise coalescing
+-        if (identityOrder.length === 2) {
+-          await new Promise((resolve) => setTimeout(resolve, 25));
+-        }
+-        const body = {
+-          identifier,
+-          traits: [],
+-          flags: [
+-            {
+-              id: 1,
+-              feature: { id: 10, name: 'workspace_onboarding_mode', type: 'MULTIVARIATE' },
+-              enabled: true,
+-              feature_state_value: 'blank_canvas',
+-              variant: 'control',
+-              reason: 'SPLIT; weight=50.0',
+-              metadata: {
+-                experiment: { id: 1, name: 'Workspace Onboarding Mode Test', in_experiment: true },
+-              },
+-            },
+-          ],
+-        };
+-        return {
+-          ok: true,
+-          status: 200,
+-          json: async () => body,
+-          text: async () => JSON.stringify(body),
+-        };
+-      }
+-      if (url.includes('/v1/events')) {
+-        const parsedBody = JSON.parse(String(init?.body ?? '{}')) as { events?: RecordedEvent[] };
+-        if (Array.isArray(parsedBody.events)) {
+-          capturedEvents.push(...parsedBody.events);
+-        }
+-        const ack = { accepted: parsedBody.events?.length ?? 0, rejected: [] };
+-        return { ok: true, status: 202, json: async () => ack, text: async () => JSON.stringify(ack) };
+-      }
+-      throw new Error(`Unexpected fetch URL in test: ${url}`);
+-    };
+-
+-    render(<App client={client} initialVisitorId="vis_seq_initial" fetchImpl={slowFirstFetch} />);
+-
+-    await waitFor(() => {
+-      expect(capturedEvents.some((e) => e.event === '$flag_exposure' && e.identifier === 'vis_seq_initial')).toBe(true);
+-    });
+-
+-    // Click Rotate twice rapidly; intermediate rotation is skipped while first rotation settles,
+-    // and final visitor still flushes $flag_exposure even though it lands on the same `control` variant.
+-    fireEvent.click(screen.getByTestId('hud-new-visitor-btn'));
+-    fireEvent.click(screen.getByTestId('hud-new-visitor-btn'));
+-
+-    const finalVisitor = screen.getByTestId('hud-visitor-id').textContent ?? '';
+-    expect(finalVisitor).not.toBe('vis_seq_initial');
+-
+-    await waitFor(() => {
+-      expect(capturedEvents.some((e) => e.event === '$flag_exposure' && e.identifier === finalVisitor)).toBe(true);
+-    });
+-
+-    // Browser popstate navigation with ?variant=preloaded_starter syncs editor and preview override
+-    window.history.replaceState({}, '', '/?variant=preloaded_starter');
+-    fireEvent(window, new PopStateEvent('popstate'));
+-    expect(await screen.findByTestId('preloaded-starter-editor')).toBeInTheDocument();
+-    expect(screen.getByTestId('preview-override-pill')).toBeInTheDocument();
+-  });
 -});
 
-Type APPROVE to ship winner and clean up flag: Shipped 'preloaded_starter' (experiment #1 completed, flag archived via cli, branch 'chore/retire-workspace-onboarding-mode' committed at 6509f22040a0f5a1d200c5cad25c631a6e4b9788).
+Type APPROVE to ship winner and clean up flag: Pre-write Snapshot: /tmp/statguard_ship_proof_5b3lyrnt/statguard-cleanup-work/.statguard/snapshots/1-20261129T120436Z.json
+1-Line Rollback:    flagsmith feature update workspace_onboarding_mode --unarchive -p 1 --api-url http://127.0.0.1:58425 --no-input --yes && flagsmith flag update workspace_onboarding_mode --enable --value blank_canvas --weight preloaded_starter=0 -e fs_sandbox_client_key -p 1 --api-url http://127.0.0.1:58425 --no-input --yes
+Shipped 'preloaded_starter' (experiment #1 completed, flag archived via cli, branch 'chore/retire-workspace-onboarding-mode' committed at 2e7707c7657fee6153639f5dd09c1123aeb746c3).
 PR creation skipped (--skip-pr). Structured PR payload:
 {
   "title": "chore: retire workspace_onboarding_mode and ship preloaded_starter",
   "head": "chore/retire-workspace-onboarding-mode",
   "base": "main",
   "branch": "chore/retire-workspace-onboarding-mode",
-  "commit_sha": "6509f22040a0f5a1d200c5cad25c631a6e4b9788",
+  "commit_sha": "2e7707c7657fee6153639f5dd09c1123aeb746c3",
   "experiment_id": 1,
   "feature_name": "workspace_onboarding_mode",
   "winning_variant": "preloaded_starter",

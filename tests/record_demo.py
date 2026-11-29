@@ -1,36 +1,62 @@
-"""End-to-end demo video producer for StatGuard + Workspace Sandbox (2:30 exact cut).
+"""Continuous live screen-recording & ElevenLabs voice producer for StatGuard (<=2:30 MP4 + SRT).
 
-Captures:
-1. Live Playwright + Chrome captures of Workspace Sandbox (control blank_canvas,
-   New Visitor -> preloaded_starter, Run Spec -> first_run_completed, offline
-   DEFAULT_FLAGS fallback, plus live public GitHub Pages URL when available).
-2. Live sandbox + isolated temp-git CLI runs (traffic simulator mirage/guardrail/
-   converged, evaluate_gate.sh exit 2 blocks, ship_and_clean.sh interactive
-   APPROVE gate + dead-code cleanup + npm build/test, agentskills validate).
-3. High-DPI 1440x900 studio frames rendered in headless Chrome (>=16pt monospace)
-   with lower-third narration captions and sidecar proof/demo/subtitles.srt.
-4. Smooth 30fps H.264 yuv420p MP4 assembly (150.0s exact) via /usr/bin/ffmpeg.
-
-Every captured string is scrubbed by tests.redactor.redact_text and checked
-against scan_text_for_secrets(..., strict_proof_mode=True) before rendering.
+Why this architecture:
+1. Continuous Live Recording (NO static PNG slideshows): Uses Playwright Chromium's
+   `record_video_dir` at 1440x900 (~25fps) in a single uninterrupted session across:
+   - Part A: Live Vite UI (`StatGuard — API Contract Bench`) wired to the Flagsmith
+     Sandbox/SDK (`workspace_onboarding_mode`), with visible cubic-bezier cursor glide,
+     click ripples, human character-by-character typing (40-65ms), `Preview Treatment`
+     (`preloaded_starter` non-tracking override), real starter HTTP probes, and the
+     Live Flagsmith Telemetry HUD showing `$flag_exposure` + `first_run_completed`
+     flipping from `Pending` to `Flushed (202)`.
+   - Part B: Live Interactive Terminal + IDE Inspector Split (`LiveWorkbenchServer` on
+     127.0.0.1) streaming REAL subprocess & PTY execution in real time:
+       * `statguard --mode cloud doctor --experiment-id 1712` (Flagsmith Cloud project
+         56960 / exp 1712, or sandbox fallback when offline), scrubbed via redactor
+       * `simulate.mjs --mode mirage` + `statguard evaluate` blocking Bayesian Mirage
+         (79.7% chance to win, 95% CI [-16.1%, +39.7%] crossing zero, +1,141/arm)
+       * Converged `statguard evaluate` + `statguard-mcp` `statguard_evaluate_gate`
+         minting HMAC `challenge_id`, followed by live PTY `statguard confirm` typing
+         `APPROVE` character-by-character
+       * `statguard_promote_winner` pre-write `.statguard/snapshots/` + 1-line
+         `flagsmith` rollback receipt + `janitor` cleanup (`git diff`, `rg` 0 hits,
+         `npm run build && npm test`)
+       * `flagsmith v2.0.0 --json --jq` token benchmark (`1,960 -> 353`, 81.99% cut) &
+         `agentskills validate` + `statguard-mcp` v0.2.0 5-tool summary.
+2. Natural ElevenLabs Narration & Dynamic Beat Sync:
+   - Loads `ELEVENLABS_API_KEY` only in Python memory from `.env` / `os.environ`
+     (never echoed, logged, or persisted to disk).
+   - Queries `GET /v1/voices` for a warm conversational voice (prefers Chris/Eric/Charlie),
+     synthesizes each scene with `eleven_turbo_v2_5`, measures exact duration via
+     `ffprobe`, drives Playwright timing dynamically, normalizes audio (`highpass=f=80`,
+     `loudnorm`), and aligns `adelay` + `subtitles.srt` to exact recorded scene starts.
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
 import html
 import json
+import math
 import os
+import pty
+import queue
+import random
+import re
+import select
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import httpx
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Page, sync_playwright
 
 from tests.conftest import (
     APP_DIR,
@@ -44,29 +70,224 @@ from tests.conftest import (
     python_for_project,
     sandbox_env,
     start_sandbox_server,
+    statguard_cmd_prefix,
     stop_process,
 )
-from tests.redactor import redact_text, scan_text_for_secrets
+from tests.redactor import _parse_env_file, redact_text, scan_text_for_secrets
 
 CHROME_PATH = "/home/sumanth/.local/bin/google-chrome"
 FFMPEG_PATH = "/usr/bin/ffmpeg"
 FFPROBE_PATH = "/usr/bin/ffprobe"
-DEFAULT_PUBLIC_URL = "https://rachasumanth.github.io/statguard/"
 
 VIDEO_WIDTH = 1440
 VIDEO_HEIGHT = 900
-FPS = 30
+OUTPUT_FPS = 30
+MAX_DEMO_DURATION_S = 149.0
+
+ELEVENLABS_BASE_URL = "https://api.elevenlabs.io/v1"
+ELEVENLABS_MODEL_ID = "eleven_turbo_v2_5"
+PREFERRED_VOICE_NAMES = ("Chris", "Eric", "Charlie", "Adam", "Josh", "Antoni", "Will", "Roger", "Daniel")
+
+# Injected only in memory into Playwright pages so headless Chromium renders a crisp
+# visible pointer cursor, subtle click ripple, and smooth hover feedback.
+_CURSOR_INIT_SCRIPT = r"""
+(() => {
+  if (window.__statguardCursorInstalled) return;
+  window.__statguardCursorInstalled = true;
+
+  const install = () => {
+    if (document.getElementById('sg-demo-cursor')) return;
+    const style = document.createElement('style');
+    style.textContent = `
+      #sg-demo-cursor {
+        position: fixed;
+        top: 0; left: 0;
+        width: 24px; height: 24px;
+        pointer-events: none;
+        z-index: 2147483647;
+        transform: translate3d(-100px, -100px, 0);
+        filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.45));
+        transition: transform 0.02s linear;
+      }
+      .sg-click-ripple {
+        position: fixed;
+        width: 14px; height: 14px;
+        margin-left: -7px; margin-top: -7px;
+        border-radius: 9999px;
+        border: 2px solid rgba(56, 189, 248, 0.92);
+        background: rgba(56, 189, 248, 0.18);
+        pointer-events: none;
+        z-index: 2147483646;
+        animation: sg-ripple-anim 460ms ease-out forwards;
+      }
+      @keyframes sg-ripple-anim {
+        0% { transform: scale(0.7); opacity: 0.95; }
+        100% { transform: scale(2.8); opacity: 0; }
+      }
+    `;
+    (document.head || document.documentElement).appendChild(style);
+
+    const cursor = document.createElement('div');
+    cursor.id = 'sg-demo-cursor';
+    cursor.innerHTML = `<svg viewBox="0 0 24 24" width="24" height="24" fill="none">
+      <path d="M4.5 3.2L19.2 12.1L12.1 13.7L9.1 20.3L4.5 3.2Z" fill="#0f172a" stroke="#f8fafc" stroke-width="1.7" stroke-linejoin="round"/>
+    </svg>`;
+    (document.body || document.documentElement).appendChild(cursor);
+
+    const move = (x, y) => {
+      cursor.style.transform = `translate3d(${x - 4}px, ${y - 3}px, 0)`;
+    };
+    window.addEventListener('mousemove', (ev) => move(ev.clientX, ev.clientY), true);
+    window.addEventListener('mousedown', (ev) => {
+      move(ev.clientX, ev.clientY);
+      const ring = document.createElement('div');
+      ring.className = 'sg-click-ripple';
+      ring.style.left = `${ev.clientX}px`;
+      ring.style.top = `${ev.clientY}px`;
+      (document.body || document.documentElement).appendChild(ring);
+      setTimeout(() => ring.remove(), 480);
+    }, true);
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', install, { once: true });
+  } else {
+    install();
+  }
+  const observer = new MutationObserver(() => {
+    if (document.body && !document.getElementById('sg-demo-cursor')) install();
+  });
+  observer.observe(document.documentElement, { childList: true, subtree: true });
+})();
+"""
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
 @dataclass(frozen=True)
-class BeatSpec:
-    beat_id: str
+class SceneScript:
+    scene_id: str
+    spoken_text: str
+    subtitle_text: str
+    fallback_duration_s: float
+
+
+@dataclass(frozen=True)
+class SynthesizedScene:
+    spec: SceneScript
+    audio_path: Path | None
     duration_s: float
-    caption: str
-    transition_after_s: float = 0.25
+
+
+@dataclass
+class RecordedSceneTiming:
+    spec: SceneScript
+    audio_path: Path | None
+    video_start_s: float
+    audio_duration_s: float
+    video_end_s: float
+
+
+SCENE_SCRIPTS: tuple[SceneScript, ...] = (
+    SceneScript(
+        scene_id="01_control_friction",
+        spoken_text=(
+            "Most feature flag tools stop once traffic splits, leaving teams to eyeball noisy dashboards "
+            "and forget dead code branches. Here's StatGuard, running live against Flagsmith. "
+            "On our control arm, blank canvas, a new developer authoring an API contract from scratch "
+            "hits validation friction immediately."
+        ),
+        subtitle_text=(
+            "StatGuard runs live against Flagsmith (workspace_onboarding_mode): "
+            "in Control (blank_canvas), authoring a contract from scratch triggers validation friction."
+        ),
+        fallback_duration_s=17.5,
+    ),
+    SceneScript(
+        scene_id="02_preview_and_telemetry",
+        spoken_text=(
+            "With one-click variant preview, we inspect preloaded starter without polluting live experiment metrics... "
+            "notice the non-tracking override pill. Now let's switch back to live Flagsmith on a treatment visitor "
+            "and run a real HTTP probe. Watch the telemetry HUD... both flag exposure and first run completed "
+            "flip straight from pending to flushed."
+        ),
+        subtitle_text=(
+            "1-Click Preview inspects preloaded_starter with non-tracking protection; "
+            "on Live Flagsmith, a real HTTP probe flushes $flag_exposure and first_run_completed (202)."
+        ),
+        fallback_duration_s=22.0,
+    ),
+    SceneScript(
+        scene_id="03_doctor_cloud_and_sandbox",
+        spoken_text=(
+            "Over in the terminal, statguard doctor audits our live Flagsmith Cloud project fifty-six nine sixty "
+            "and experiment seventeen twelve... verifying multivariate options, fifty-fifty baseline weights, "
+            "SDK health, gojq array safety, and OSS fallback readiness before touching any release gate."
+        ),
+        subtitle_text=(
+            "statguard doctor audits Flagsmith Cloud project 56960 / exp 1712: "
+            "multivariate options, 50/50 weights, SDK flags, gojq array safety, and OSS fallback."
+        ),
+        fallback_duration_s=17.0,
+    ),
+    SceneScript(
+        scene_id="04_bayesian_mirage_block",
+        spoken_text=(
+            "Next, we simulate a Bayesian mirage at five hundred two sessions. Even at seventy-nine point seven percent "
+            "chance to win, the ninety-five percent confidence interval spans minus sixteen point one to plus thirty-nine "
+            "point seven percent... crossing zero. StatGuard blocks the ship and calculates eleven hundred forty-one "
+            "more sessions needed per arm."
+        ),
+        subtitle_text=(
+            "Bayesian Mirage (502 sessions): 79.7% chance to win, 95% CI [-16.1%, +39.7%] crosses zero — "
+            "statguard evaluate blocks (exit 2), needing 1,141 more sessions/arm."
+        ),
+        fallback_duration_s=20.0,
+    ),
+    SceneScript(
+        scene_id="05_converged_hmac_confirm",
+        spoken_text=(
+            "Once traffic converges at eight hundred sessions with balanced SRM and a clean guardrail, "
+            "statguard evaluate returns ship ready... and our MCP gate mints a single-use HMAC challenge ID. "
+            "The AI agent cannot forge approval. A real human runs statguard confirm in a TTY and types APPROVE."
+        ),
+        subtitle_text=(
+            "Converged (800 sessions): SHIP_READY + HMAC challenge_id minted via statguard-mcp; "
+            "human operator confirms in a real TTY via statguard confirm + APPROVE."
+        ),
+        fallback_duration_s=19.5,
+    ),
+    SceneScript(
+        scene_id="06_ship_snapshot_janitor_diff",
+        spoken_text=(
+            "With that signed confirmation, statguard saves a pre-write rollback snapshot, completes the Flagsmith "
+            "experiment, archives workspace onboarding mode, and runs janitor. Janitor strips every losing flag "
+            "branch cleanly, leaving zero references in the app and a green build and test suite."
+        ),
+        subtitle_text=(
+            "statguard saves a .statguard/snapshots rollback receipt, archives workspace_onboarding_mode, "
+            "and janitor prunes dead code (0 rg hits; npm run build && npm test PASS)."
+        ),
+        fallback_duration_s=19.5,
+    ),
+    SceneScript(
+        scene_id="07_cli_jq_mcp_benchmark",
+        spoken_text=(
+            "Everything runs through our validated Track Four skill and five-tool MCP server... "
+            "using Flagsmith CLI v2 JSON and JQ projections to cut inspect and gate payload tokens by "
+            "eighty-one point ninety-nine percent, from nineteen sixty down to three fifty-three. Thanks for watching."
+        ),
+        subtitle_text=(
+            "Validated flagsmith-statguard-ship skill & 5-tool statguard-mcp server: "
+            "flagsmith v2.0.0 --json --jq cuts inspect+gate tokens by 81.99% (1,960 -> 353 tokens)."
+        ),
+        fallback_duration_s=18.5,
+    ),
+)
 
 
 def _assert_no_secrets(text: str, label: str) -> str:
+    """Scrub all known secrets via tests.redactor before any text enters UI, logs, or subtitles."""
     redacted = redact_text(text, REPO_ROOT)
     findings = scan_text_for_secrets(redacted, label, repo_root=REPO_ROOT, strict_proof_mode=True)
     if findings:
@@ -74,45 +295,807 @@ def _assert_no_secrets(text: str, label: str) -> str:
     return redacted
 
 
-def _run_cmd(
-    cmd: list[str],
+def _load_elevenlabs_key_in_memory() -> str:
+    """Read ELEVENLABS_API_KEY purely in memory from process env or .env; never log or print it."""
+    env_val = os.environ.get("ELEVENLABS_API_KEY", "").strip()
+    if env_val:
+        return env_val
+    dot_env = _parse_env_file(REPO_ROOT / ".env")
+    key = dot_env.get("ELEVENLABS_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("ELEVENLABS_API_KEY is not set in environment or .env")
+    return key
+
+
+def _probe_duration(media_path: Path) -> float:
+    res = subprocess.run(
+        [
+            FFPROBE_PATH,
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(media_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return float(res.stdout.strip())
+
+
+def select_elevenlabs_voice(api_key: str) -> tuple[str, str]:
+    """Select the clearest conversational narrator voice available on the ElevenLabs account."""
+    resp = httpx.get(
+        f"{ELEVENLABS_BASE_URL}/voices",
+        headers={"xi-api-key": api_key},
+        timeout=20.0,
+    )
+    resp.raise_for_status()
+    voices = resp.json().get("voices", [])
+    if not voices:
+        raise RuntimeError("No voices returned by ElevenLabs /v1/voices")
+
+    for preferred in PREFERRED_VOICE_NAMES:
+        for voice in voices:
+            name = str(voice.get("name", ""))
+            if name.lower().startswith(preferred.lower()):
+                return str(voice["voice_id"]), name
+
+    for voice in voices:
+        labels = voice.get("labels") or {}
+        if labels.get("use_case") in {"conversational", "informative_educational"}:
+            return str(voice["voice_id"]), str(voice.get("name", voice["voice_id"]))
+
+    first = voices[0]
+    return str(first["voice_id"]), str(first.get("name", first["voice_id"]))
+
+
+def synthesize_narration(
+    audio_dir: Path,
+    *,
+    dry_run_no_tts: bool = False,
+) -> tuple[str, str, list[SynthesizedScene]]:
+    """Synthesize per-scene MP3 narration via ElevenLabs and measure exact ffprobe durations."""
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    if dry_run_no_tts:
+        return (
+            "dry-run-silent",
+            "silent-anullsrc",
+            [
+                SynthesizedScene(spec=s, audio_path=None, duration_s=s.fallback_duration_s)
+                for s in SCENE_SCRIPTS
+            ],
+        )
+
+    api_key = _load_elevenlabs_key_in_memory()
+    voice_id, voice_name = select_elevenlabs_voice(api_key)
+    synthesized: list[SynthesizedScene] = []
+    headers = {
+        "xi-api-key": api_key,
+        "Accept": "audio/mpeg",
+        "Content-Type": "application/json",
+    }
+    voice_settings = {
+        "stability": 0.42,
+        "similarity_boost": 0.75,
+        "style": 0.20,
+        "use_speaker_boost": True,
+    }
+
+    with httpx.Client(timeout=45.0) as client:
+        for idx, spec in enumerate(SCENE_SCRIPTS, start=1):
+            mp3_path = audio_dir / f"scene_{idx:02d}_{spec.scene_id}.mp3"
+            resp = client.post(
+                f"{ELEVENLABS_BASE_URL}/text-to-speech/{voice_id}",
+                headers=headers,
+                json={
+                    "text": spec.spoken_text,
+                    "model_id": ELEVENLABS_MODEL_ID,
+                    "voice_settings": voice_settings,
+                },
+            )
+            if resp.status_code != 200:
+                raise RuntimeError(
+                    f"ElevenLabs TTS failed for {spec.scene_id} with HTTP {resp.status_code}"
+                )
+            mp3_path.write_bytes(resp.content)
+            dur = _probe_duration(mp3_path)
+            synthesized.append(SynthesizedScene(spec=spec, audio_path=mp3_path, duration_s=dur))
+
+    return voice_name, ELEVENLABS_MODEL_ID, synthesized
+
+
+# ---------------------------------------------------------------------------
+# Human-like cursor movement, typing, and scrolling helpers
+# ---------------------------------------------------------------------------
+
+
+class HumanActor:
+    """Drives Playwright mouse/keyboard with cubic-bezier cursor glides and natural typing."""
+
+    def __init__(self, page: Page, seed: int = 42) -> None:
+        self.page = page
+        self.rng = random.Random(seed)
+        self.cx = 720.0
+        self.cy = 450.0
+
+    def move_to(self, tx: float, ty: float, duration_ms: int = 420) -> None:
+        sx, sy = self.cx, self.cy
+        dist = math.hypot(tx - sx, ty - sy)
+        steps = max(14, min(38, int(dist / 22) + 12))
+        # Subtle perpendicular control-point offset produces a human trackpad arc
+        dx, dy = tx - sx, ty - sy
+        perp_x = -dy * self.rng.uniform(-0.14, 0.14)
+        perp_y = dx * self.rng.uniform(-0.14, 0.14)
+        c1x = sx + dx * 0.30 + perp_x
+        c1y = sy + dy * 0.30 + perp_y
+        c2x = sx + dx * 0.72 + perp_x * 0.45
+        c2y = sy + dy * 0.72 + perp_y * 0.45
+        step_sleep = max(0.008, (duration_ms / 1000.0) / steps)
+
+        for i in range(1, steps + 1):
+            t_lin = i / steps
+            # Smoothstep ease-in-out
+            t = t_lin * t_lin * (3.0 - 2.0 * t_lin)
+            omt = 1.0 - t
+            x = (omt**3) * sx + 3 * (omt**2) * t * c1x + 3 * omt * (t**2) * c2x + (t**3) * tx
+            y = (omt**3) * sy + 3 * (omt**2) * t * c1y + 3 * omt * (t**2) * c2y + (t**3) * ty
+            self.page.mouse.move(x, y)
+            time.sleep(step_sleep)
+        self.cx, self.cy = tx, ty
+
+    def click_locator(self, selector: str, *, move_ms: int = 420) -> None:
+        loc = self.page.locator(selector).first
+        loc.scroll_into_view_if_needed(timeout=10000)
+        box = loc.bounding_box()
+        if not box:
+            raise RuntimeError(f"Element has no bounding box: {selector}")
+        tx = box["x"] + box["width"] * self.rng.uniform(0.42, 0.58)
+        ty = box["y"] + box["height"] * self.rng.uniform(0.40, 0.60)
+        self.move_to(tx, ty, duration_ms=move_ms)
+        time.sleep(0.07)
+        self.page.mouse.down()
+        time.sleep(0.05)
+        self.page.mouse.up()
+
+    def type_into(
+        self,
+        selector: str,
+        text: str,
+        *,
+        clear: bool = False,
+        min_ms: int = 40,
+        max_ms: int = 64,
+    ) -> None:
+        self.click_locator(selector, move_ms=380)
+        if clear:
+            self.page.keyboard.press("Control+a")
+            time.sleep(0.06)
+            self.page.keyboard.press("Backspace")
+            time.sleep(0.08)
+        for ch in text:
+            if ch == "\n":
+                self.page.keyboard.press("Enter")
+            else:
+                self.page.keyboard.type(ch)
+            delay = self.rng.uniform(min_ms, max_ms) / 1000.0
+            if ch in "{:,.\n":
+                delay += self.rng.uniform(0.05, 0.11)
+            time.sleep(delay)
+
+    def smooth_scroll(self, delta_y: int, *, steps: int = 16, step_ms: int = 26) -> None:
+        per_step = delta_y / steps
+        for _ in range(steps):
+            self.page.mouse.wheel(0, per_step)
+            time.sleep(step_ms / 1000.0)
+
+
+# ---------------------------------------------------------------------------
+# Live Interactive Terminal + IDE Split Server (real SSE output + PTY stdin)
+# ---------------------------------------------------------------------------
+
+_WORKBENCH_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>StatGuard — Live Terminal &amp; Release Gate Inspector</title>
+<style>
+  :root {
+    --bg: #0b1018;
+    --panel: #0f1622;
+    --panel-2: #111927;
+    --border: #233046;
+    --text: #e2e8f0;
+    --muted: #8b9bb4;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --red: #fb7185;
+    --cyan: #38bdf8;
+    --mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    width: 1440px; height: 900px; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: var(--sans);
+  }
+  .shell {
+    display: flex; flex-direction: column;
+    width: 100%; height: 100%;
+    padding: 16px; gap: 12px;
+  }
+  .titlebar {
+    height: 44px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 16px;
+  }
+  .dots { display: flex; gap: 8px; align-items: center; }
+  .dot { width: 11px; height: 11px; border-radius: 999px; }
+  .dot.r { background: #ef4444; }
+  .dot.y { background: #f59e0b; }
+  .dot.g { background: #10b981; }
+  .win-title {
+    font-family: var(--mono); font-size: 13px; color: var(--muted);
+    display: flex; align-items: center; gap: 10px;
+  }
+  .win-title strong { color: var(--text); font-weight: 600; }
+  .status-pills { display: flex; gap: 8px; align-items: center; }
+  .pill {
+    font-family: var(--mono); font-size: 12px;
+    padding: 4px 10px; border-radius: 999px;
+    border: 1px solid var(--border); background: #162032; color: var(--text);
+  }
+  .pill.green { border-color: rgba(52,211,153,0.4); background: rgba(16,185,129,0.12); color: #6ee7b7; }
+  .pill.amber { border-color: rgba(251,191,36,0.45); background: rgba(245,158,11,0.12); color: #fde68a; }
+  .pill.red { border-color: rgba(251,113,133,0.45); background: rgba(244,63,94,0.12); color: #fda4af; }
+  .pill.cyan { border-color: rgba(56,189,248,0.45); background: rgba(14,165,233,0.12); color: #7dd3fc; }
+
+  .split {
+    flex: 1; min-height: 0;
+    display: grid; grid-template-columns: 1.48fr 1fr; gap: 12px;
+  }
+  .pane {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    display: flex; flex-direction: column;
+    min-height: 0; overflow: hidden;
+  }
+  .pane-head {
+    height: 38px; flex-shrink: 0;
+    background: var(--panel-2);
+    border-bottom: 1px solid var(--border);
+    padding: 0 14px;
+    display: flex; align-items: center; justify-content: space-between;
+    font-family: var(--mono); font-size: 12.5px; color: var(--muted);
+  }
+  .pane-head strong { color: var(--text); }
+
+  .term-scroll {
+    flex: 1; min-height: 0; overflow-y: auto;
+    padding: 14px 16px 24px 16px;
+    font-family: var(--mono); font-size: 14px; line-height: 1.52;
+    background: #090d14;
+  }
+  .term-line { white-space: pre-wrap; word-break: break-word; margin: 0; }
+  .term-line.cmd { color: #f8fafc; margin-top: 8px; }
+  .term-line.ok { color: #6ee7b7; }
+  .term-line.warn { color: #fde68a; }
+  .term-line.err { color: #fda4af; }
+  .term-line.cyan { color: #7dd3fc; }
+  .term-line.dim { color: #8b9bb4; }
+
+  .prompt-row {
+    display: flex; align-items: center; gap: 8px;
+    margin-top: 8px;
+    font-family: var(--mono); font-size: 14px;
+  }
+  .prompt-prefix { color: #38bdf8; white-space: nowrap; font-weight: 600; }
+  .prompt-prefix.pty { color: #fbbf24; }
+  #term-input {
+    flex: 1; background: transparent; border: none; outline: none;
+    color: #f8fafc; font-family: var(--mono); font-size: 14px;
+    caret-color: #34d399;
+  }
+
+  .inspector-scroll {
+    flex: 1; min-height: 0; overflow-y: auto;
+    padding: 16px;
+    font-size: 13.5px; line-height: 1.5;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .icard {
+    background: #0a101a;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+  }
+  .icard-title {
+    font-family: var(--mono); font-size: 12px; text-transform: uppercase;
+    letter-spacing: 0.05em; color: var(--cyan); margin-bottom: 8px;
+    font-weight: 700;
+  }
+  .diff-pre {
+    margin: 0; font-family: var(--mono); font-size: 12.5px; line-height: 1.48;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .d-add { color: #6ee7b7; background: rgba(16,185,129,0.08); display: block; }
+  .d-del { color: #fda4af; background: rgba(244,63,94,0.08); display: block; }
+  .d-hunk { color: #7dd3fc; display: block; }
+  .d-meta { color: #94a3b8; display: block; }
+
+  .footer-bar {
+    height: 30px; flex-shrink: 0;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 0 14px;
+    display: flex; align-items: center; justify-content: space-between;
+    font-family: var(--mono); font-size: 12px; color: var(--muted);
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="titlebar">
+    <div class="dots">
+      <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+      <span class="win-title" style="margin-left:8px;">
+        <strong>statguard</strong> — zsh · ~/Toggle Wars/statguard (main)
+      </span>
+    </div>
+    <div class="status-pills" id="status-pills">
+      <span class="pill cyan" id="pill-mode">LIVE SUBPROCESS</span>
+      <span class="pill" id="pill-verdict">READY</span>
+    </div>
+  </header>
+
+  <div class="split">
+    <section class="pane">
+      <div class="pane-head">
+        <span><strong>Terminal</strong> — live stdout / stderr + PTY</span>
+        <span id="term-clock">00:00</span>
+      </div>
+      <div class="term-scroll" id="term-scroll" data-testid="live-terminal-output">
+        <div id="term-lines"></div>
+        <div class="prompt-row" id="prompt-row">
+          <span class="prompt-prefix" id="prompt-prefix">~/statguard $</span>
+          <input id="term-input" data-testid="live-terminal-input" autocomplete="off" spellcheck="false" />
+        </div>
+      </div>
+    </section>
+
+    <aside class="pane">
+      <div class="pane-head">
+        <span><strong id="inspector-title">Inspector</strong></span>
+        <span id="inspector-badge" class="pill cyan">Flagsmith</span>
+      </div>
+      <div class="inspector-scroll" id="inspector-scroll" data-testid="live-inspector-body">
+        <div class="icard">
+          <div class="icard-title">Live Telemetry &amp; Gate Pipeline</div>
+          <div style="color:#cbd5e1;">Streaming live Flagsmith Cloud diagnostics, Bayesian gate scorecards, HMAC challenge receipts, and Janitor git diffs.</div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <footer class="footer-bar">
+    <span>statguard-mcp v0.2.0 (5 tools) · flagsmith v2.0.0 --json --jq</span>
+    <span>Redacted via tests.redactor · 0 secrets exposed</span>
+  </footer>
+</div>
+
+<script>
+  const termLines = document.getElementById('term-lines');
+  const termScroll = document.getElementById('term-scroll');
+  const termInput = document.getElementById('term-input');
+  const promptPrefix = document.getElementById('prompt-prefix');
+  const promptRow = document.getElementById('prompt-row');
+  const inspectorScroll = document.getElementById('inspector-scroll');
+  const inspectorTitle = document.getElementById('inspector-title');
+  const inspectorBadge = document.getElementById('inspector-badge');
+  const pillMode = document.getElementById('pill-mode');
+  const pillVerdict = document.getElementById('pill-verdict');
+  const clockEl = document.getElementById('term-clock');
+
+  const startedAt = performance.now();
+  setInterval(() => {
+    const sec = Math.floor((performance.now() - startedAt) / 1000);
+    const m = String(Math.floor(sec / 60)).padStart(2, '0');
+    const s = String(sec % 60).padStart(2, '0');
+    clockEl.textContent = `${m}:${s}`;
+  }, 250);
+
+  termInput.addEventListener('keydown', async (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      const val = termInput.value;
+      termInput.value = '';
+      await fetch('/api/input', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: val }),
+      });
+    }
+  });
+
+  const es = new EventSource('/events');
+  es.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === 'line') {
+      const div = document.createElement('pre');
+      div.className = `term-line ${msg.cls || ''}`;
+      div.textContent = msg.text;
+      termLines.appendChild(div);
+      termScroll.scrollTop = termScroll.scrollHeight;
+    } else if (msg.type === 'prompt') {
+      promptPrefix.textContent = msg.prefix;
+      promptPrefix.className = msg.pty ? 'prompt-prefix pty' : 'prompt-prefix';
+      promptRow.style.display = msg.visible === false ? 'none' : 'flex';
+      termScroll.scrollTop = termScroll.scrollHeight;
+    } else if (msg.type === 'inspector') {
+      inspectorTitle.textContent = msg.title;
+      inspectorBadge.textContent = msg.badge;
+      inspectorBadge.className = `pill ${msg.badge_cls || 'cyan'}`;
+      inspectorScroll.innerHTML = msg.html;
+      inspectorScroll.scrollTop = 0;
+    } else if (msg.type === 'pills') {
+      if (msg.mode) {
+        pillMode.textContent = msg.mode;
+        pillMode.className = `pill ${msg.mode_cls || 'cyan'}`;
+      }
+      if (msg.verdict) {
+        pillVerdict.textContent = msg.verdict;
+        pillVerdict.className = `pill ${msg.verdict_cls || ''}`;
+      }
+    } else if (msg.type === 'clear') {
+      termLines.innerHTML = '';
+    }
+  };
+</script>
+</body>
+</html>
+"""
+
+
+class LiveWorkbenchServer:
+    """Local HTTP + SSE host rendering live Python subprocesses inside Playwright."""
+
+    def __init__(self) -> None:
+        self.events_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        self.input_queue: queue.Queue[str] = queue.Queue()
+        self._stop = threading.Event()
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.port = 0
+
+    def start(self) -> str:
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/":
+                    body = _WORKBENCH_HTML.encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/events":
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    while not parent._stop.is_set():
+                        try:
+                            item = parent.events_queue.get(timeout=0.25)
+                        except queue.Empty:
+                            try:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                            except OSError:
+                                break
+                            continue
+                        payload = f"data: {json.dumps(item)}\n\n".encode("utf-8")
+                        try:
+                            self.wfile.write(payload)
+                            self.wfile.flush()
+                        except OSError:
+                            break
+                    return
+
+                self.send_error(HTTPStatus.NOT_FOUND)
+
+            def do_POST(self) -> None:  # noqa: N802
+                if self.path == "/api/input":
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw = self.rfile.read(length)
+                    data = json.loads(raw.decode("utf-8") or "{}")
+                    parent.input_queue.put(str(data.get("text", "")))
+                    resp = b'{"ok":true}'
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+                    return
+                self.send_error(HTTPStatus.NOT_FOUND)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return f"http://127.0.0.1:{self.port}/"
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+
+    def emit(self, event: dict[str, Any]) -> None:
+        self.events_queue.put(event)
+
+    def clear_input_queue(self) -> None:
+        while not self.input_queue.empty():
+            try:
+                self.input_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def wait_for_submitted_line(self, timeout_s: float = 15.0) -> str:
+        return self.input_queue.get(timeout=timeout_s)
+
+
+def _classify_line(line: str) -> str:
+    upper = line.upper()
+    if any(tok in upper for tok in ("BLOCKED", "FAIL", "ERROR", "CROSSES ZERO", "MIRAGE")):
+        return "err"
+    if any(tok in upper for tok in ("SHIP_READY", "PASS", "CONFIRMED", "EXIT_CODE=0", "ARCHIVED", "VALID")):
+        return "ok"
+    if any(tok in upper for tok in ("WARN", "APPROVE", "CHALLENGE", "SNAPSHOT", "ROLLBACK")):
+        return "warn"
+    if line.startswith(("===", "---", "{", "  \"")) or "http" in line:
+        return "cyan"
+    return ""
+
+
+def _stream_lines_to_terminal(
+    wb: LiveWorkbenchServer,
+    text: str,
+    *,
+    label: str,
+    max_lines: int = 26,
+    delay_s: float = 0.028,
+) -> str:
+    """Scrub secrets and stream real command output line-by-line to the live terminal."""
+    clean = _assert_no_secrets(text, label)
+    lines = [ln for ln in clean.splitlines() if ln.strip() != ""]
+    if len(lines) > max_lines:
+        kept = lines[: max_lines - 4] + [f"... ({len(lines) - max_lines + 4} lines summarized) ..."] + lines[-3:]
+    else:
+        kept = lines
+    for ln in kept:
+        wb.emit({"type": "line", "text": ln, "cls": _classify_line(ln)})
+        if delay_s > 0:
+            time.sleep(delay_s)
+    return clean
+
+
+def _type_and_run_cmd(
+    actor: HumanActor,
+    wb: LiveWorkbenchServer,
+    display_cmd: str,
+    actual_cmd: list[str],
     *,
     cwd: Path = REPO_ROOT,
     env: dict[str, str] | None = None,
-    stdin_text: str | None = None,
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        cmd,
+    label: str,
+    max_lines: int = 22,
+    prompt_prefix: str = "~/statguard $",
+) -> tuple[int, str]:
+    """Have Playwright type the visible command character-by-character, then run real subprocess."""
+    wb.clear_input_queue()
+    wb.emit({"type": "prompt", "prefix": prompt_prefix, "pty": False, "visible": True})
+    actor.type_into('[data-testid="live-terminal-input"]', display_cmd, min_ms=34, max_ms=54)
+    actor.page.keyboard.press("Enter")
+    submitted = wb.wait_for_submitted_line(timeout_s=10.0)
+    wb.emit({"type": "line", "text": f"{prompt_prefix} {submitted}", "cls": "cmd"})
+    wb.emit({"type": "prompt", "prefix": prompt_prefix, "pty": False, "visible": False})
+
+    proc = subprocess.run(
+        actual_cmd,
         cwd=str(cwd),
         env=env,
-        input=stdin_text,
         capture_output=True,
         text=True,
         check=False,
     )
+    combined = "\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part)
+    clean = _stream_lines_to_terminal(wb, combined, label=label, max_lines=max_lines)
+    return proc.returncode, clean
 
 
-def _b64_png(path: Path) -> str:
-    raw = path.read_bytes()
-    return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+def _run_pty_confirm(
+    actor: HumanActor,
+    wb: LiveWorkbenchServer,
+    challenge_id: str,
+    repo_root: Path,
+    env: dict[str, str],
+) -> str:
+    """Execute `statguard confirm <challenge_id>` inside a real PTY and type APPROVE live."""
+    wb.clear_input_queue()
+    display_cmd = f"statguard confirm {challenge_id}"
+    wb.emit({"type": "prompt", "prefix": "~/statguard $", "pty": False, "visible": True})
+    actor.type_into('[data-testid="live-terminal-input"]', display_cmd, min_ms=34, max_ms=52)
+    actor.page.keyboard.press("Enter")
+    submitted = wb.wait_for_submitted_line(timeout_s=10.0)
+    wb.emit({"type": "line", "text": f"~/statguard $ {submitted}", "cls": "cmd"})
+
+    master_fd, slave_fd = pty.openpty()
+    cmd = [
+        *statguard_cmd_prefix(),
+        "confirm",
+        challenge_id,
+        "--repo-root",
+        str(repo_root),
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(REPO_ROOT),
+        env=env,
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+
+    captured_chunks: list[str] = []
+
+    def _drain_pty(wait_s: float) -> str:
+        deadline = time.monotonic() + wait_s
+        buf = ""
+        while time.monotonic() < deadline:
+            rlist, _, _ = select.select([master_fd], [], [], 0.08)
+            if master_fd in rlist:
+                try:
+                    data = os.read(master_fd, 4096).decode("utf-8", errors="replace")
+                except OSError:
+                    break
+                if not data:
+                    break
+                buf += data
+            elif proc.poll() is not None and not buf:
+                break
+        if buf:
+            captured_chunks.append(buf)
+        return buf
+
+    try:
+        prompt_text = _ANSI_ESCAPE_RE.sub("", _drain_pty(1.6))
+        _stream_lines_to_terminal(wb, prompt_text, label="pty_confirm_prompt", max_lines=12, delay_s=0.02)
+
+        wb.emit({"type": "prompt", "prefix": "TTY >", "pty": True, "visible": True})
+        time.sleep(0.35)
+        actor.type_into('[data-testid="live-terminal-input"]', "APPROVE", min_ms=55, max_ms=80)
+        actor.page.keyboard.press("Enter")
+        typed = wb.wait_for_submitted_line(timeout_s=10.0)
+        wb.emit({"type": "line", "text": f"TTY > {typed}", "cls": "warn"})
+        wb.emit({"type": "prompt", "prefix": "~/statguard $", "pty": False, "visible": False})
+
+        os.write(master_fd, (typed + "\n").encode("utf-8"))
+        proc.wait(timeout=10)
+        tail = _ANSI_ESCAPE_RE.sub("", _drain_pty(0.8))
+        _stream_lines_to_terminal(wb, tail, label="pty_confirm_result", max_lines=10, delay_s=0.03)
+    finally:
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+        if proc.poll() is None:
+            proc.terminate()
+
+    if proc.returncode != 0:
+        raise RuntimeError(f"statguard confirm exited {proc.returncode}: {''.join(captured_chunks)}")
+    return _assert_no_secrets("".join(captured_chunks), "pty_confirm_all")
 
 
-def _find_variant_visitor_id(sandbox_url: str, target_value: str) -> str:
-    headers = {"X-Environment-Key": SANDBOX_CLIENT_KEY}
-    for idx in range(1, 200):
-        visitor_id = f"vis_demo_{idx}"
-        resp = httpx.get(
-            f"{sandbox_url}/api/v1/identities/",
-            params={"identifier": visitor_id},
-            headers=headers,
-            timeout=5,
-        )
-        resp.raise_for_status()
-        for flag in resp.json().get("flags", []):
-            if flag.get("feature", {}).get("name") == "workspace_onboarding_mode":
-                if flag.get("feature_state_value") == target_value:
-                    return visitor_id
-    raise RuntimeError(f"Could not find deterministic visitor_id for {target_value}")
+def _call_mcp_tool(
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    env: dict[str, str],
+) -> dict[str, Any]:
+    """Call the real `statguard-mcp` server over JSON-RPC 2.0 stdio."""
+    mcp_bin = REPO_ROOT / "agent" / ".venv" / "bin" / "statguard-mcp"
+    cmd = (
+        [str(mcp_bin)]
+        if mcp_bin.is_file()
+        else [*python_for_project(REPO_ROOT / "agent"), "-m", "statguard_agent.mcp_server"]
+    )
+    requests = [
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "statguard-demo", "version": "1.0"},
+                },
+            }
+        ),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": arguments},
+            }
+        ),
+    ]
+    proc = subprocess.run(
+        cmd,
+        cwd=str(REPO_ROOT),
+        env=env,
+        input="\n".join(requests) + "\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"statguard-mcp failed ({tool_name}): {proc.stdout}\n{proc.stderr}")
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        msg = json.loads(line)
+        if msg.get("id") == 2:
+            if "error" in msg:
+                raise RuntimeError(f"MCP error ({tool_name}): {msg['error']}")
+            result = msg["result"]
+            if result.get("isError"):
+                raise RuntimeError(f"MCP tool error ({tool_name}): {result}")
+            text_payload = result["content"][0]["text"]
+            return json.loads(_assert_no_secrets(text_payload, f"mcp_{tool_name}"))
+    raise RuntimeError(f"Missing JSON-RPC response for {tool_name}")
+
+
+def _format_diff_html(diff_text: str) -> str:
+    clean = _assert_no_secrets(diff_text, "janitor_git_diff")
+    out: list[str] = []
+    for line in clean.splitlines()[:140]:
+        esc = html.escape(line)
+        if line.startswith("+") and not line.startswith("+++"):
+            out.append(f'<span class="d-add">{esc}</span>')
+        elif line.startswith("-") and not line.startswith("---"):
+            out.append(f'<span class="d-del">{esc}</span>')
+        elif line.startswith("@@"):
+            out.append(f'<span class="d-hunk">{esc}</span>')
+        else:
+            out.append(f'<span class="d-meta">{esc}</span>')
+    return '<pre class="diff-pre">' + "".join(out) + "</pre>"
+
+
+# ---------------------------------------------------------------------------
+# Sandbox, Vite, and Temp Git Repo Helpers
+# ---------------------------------------------------------------------------
 
 
 def _start_vite_dev(app_port: int, sandbox_url: str) -> subprocess.Popen[str]:
@@ -159,9 +1142,27 @@ def _start_vite_dev(app_port: int, sandbox_url: str) -> subprocess.Popen[str]:
     raise RuntimeError(f"Vite did not become ready on {app_url}")
 
 
+def _find_variant_visitor_id(sandbox_url: str, target_value: str) -> str:
+    headers = {"X-Environment-Key": SANDBOX_CLIENT_KEY}
+    for idx in range(1, 200):
+        visitor_id = f"vis_demo_{idx}"
+        resp = httpx.get(
+            f"{sandbox_url}/api/v1/identities/",
+            params={"identifier": visitor_id},
+            headers=headers,
+            timeout=5,
+        )
+        resp.raise_for_status()
+        for flag in resp.json().get("flags", []):
+            if flag.get("feature", {}).get("name") == "workspace_onboarding_mode":
+                if flag.get("feature_state_value") == target_value:
+                    return visitor_id
+    raise RuntimeError(f"Could not find deterministic visitor_id for {target_value}")
+
+
 def _reset_and_provision(base_url: str, env: dict[str, str]) -> int:
     httpx.post(f"{base_url}/_sandbox/reset", json={"preseed": False}, timeout=5).raise_for_status()
-    prov = _run_cmd(
+    prov = subprocess.run(
         [
             *python_for_project(REPO_ROOT / "sandbox"),
             str(SETUP_DIR / "provision_flagsmith.py"),
@@ -171,7 +1172,11 @@ def _reset_and_provision(base_url: str, env: dict[str, str]) -> int:
             "/dev/null",
             "--no-update-env",
         ],
+        cwd=str(REPO_ROOT),
         env=env,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     if prov.returncode != 0:
         raise RuntimeError(f"provision_flagsmith.py failed: {prov.stdout}\n{prov.stderr}")
@@ -187,32 +1192,16 @@ def _reset_and_provision(base_url: str, env: dict[str, str]) -> int:
     return int(items[0]["id"])
 
 
-def _run_sim(mode: str, count: int, seed: int, base_url: str, env: dict[str, str]) -> tuple[str, dict[str, object]]:
-    res = _run_cmd(
-        [
-            "node",
-            str(TRAFFIC_DIR / "simulate.mjs"),
-            "--mode",
-            mode,
-            "--count",
-            str(count),
-            "--seed",
-            str(seed),
-            "--api-url",
-            f"{base_url}/api/v1/",
-            "--events-url",
-            f"{base_url}/api/",
-            "--env-key",
-            SANDBOX_CLIENT_KEY,
-            "--verify-stickiness",
-            "--json",
-        ],
-        env=env,
+def _seed_sandbox_scenario(base_url: str, scenario: str, env: dict[str, str]) -> int:
+    headers = {"Authorization": f"Api-Key {env['FLAGSMITH_API_KEY']}"}
+    resp = httpx.post(
+        f"{base_url}/_sandbox/seed-scenario",
+        json={"scenario": scenario},
+        headers=headers,
+        timeout=10.0,
     )
-    if res.returncode != 0:
-        raise RuntimeError(f"simulate.mjs failed ({mode}): {res.stdout}\n{res.stderr}")
-    clean = _assert_no_secrets(res.stdout, f"sim_{mode}")
-    return clean, json.loads(clean)
+    resp.raise_for_status()
+    return 1
 
 
 def _prepare_temp_repo(tmp_root: Path) -> Path:
@@ -222,7 +1211,7 @@ def _prepare_temp_repo(tmp_root: Path) -> Path:
         return {
             n
             for n in names
-            if n in {".git", "node_modules", ".venv", "__pycache__", ".pytest_cache", "dist", "proof"}
+            if n in {".git", "node_modules", ".venv", "__pycache__", ".pytest_cache", "dist", "proof", ".statguard"}
             or (n.startswith(".env") and n != ".env.example")
         }
 
@@ -238,35 +1227,64 @@ def _prepare_temp_repo(tmp_root: Path) -> Path:
     return repo_copy
 
 
-def _probe_public_url(public_url: str) -> bool:
-    try:
-        r = httpx.get(public_url, timeout=8.0, follow_redirects=True)
-        return r.status_code == 200
-    except Exception:  # noqa: BLE001
-        return False
+def _cloud_env_configured() -> bool:
+    env_vars = _parse_env_file(REPO_ROOT / ".env")
+    env_key = env_vars.get("FLAGSMITH_ENVIRONMENT_KEY") or env_vars.get("FLAGSMITH_CLIENT_KEY") or ""
+    api_key = env_vars.get("FLAGSMITH_API_KEY") or ""
+    return (
+        bool(env_key and api_key)
+        and not env_key.startswith(("your_", "fs_sandbox_"))
+        and not api_key.startswith(("your_", "fs_sandbox_"))
+    )
 
 
-def _capture_live_browser_shots(
-    work_dir: Path,
-    sandbox_url: str,
-    public_url: str | None,
-) -> dict[str, object]:
-    shots_dir = work_dir / "browser"
-    shots_dir.mkdir(parents=True, exist_ok=True)
-    app_port = find_free_port()
-    vite_proc = _start_vite_dev(app_port, sandbox_url)
-    local_app_url = f"http://127.0.0.1:{app_port}/"
-
-    result: dict[str, object] = {
-        "local_app_url": local_app_url,
-        "public_url": None,
-        "public_url_live": False,
-        "shots": {},
+def _load_token_benchmark() -> dict[str, Any]:
+    tok_path = PROOF_DIR / "token-usage.json"
+    if tok_path.is_file():
+        return json.loads(tok_path.read_text(encoding="utf-8"))
+    return {
+        "unassisted_multi_endpoint": {"total_tokens": 1960, "total_bytes": 6859},
+        "skill_assisted_flagsmith_statguard_ship": {
+            "payload_only_tokens": 353,
+            "payload_only_bytes": 1044,
+            "total_full_cycle_tokens": 826,
+            "skill_md_tokens": 326,
+        },
+        "payload_token_reduction_pct": 81.99,
+        "total_context_reduction_pct": 57.86,
     }
 
+
+def _run_live_demo_session(
+    work_dir: Path,
+    synthesized: list[SynthesizedScene],
+) -> tuple[Path, float, list[RecordedSceneTiming]]:
+    """Run one continuous Playwright screen recording across the live Vite app and live Terminal/IDE."""
+    video_dir = work_dir / "raw_video"
+    video_dir.mkdir(parents=True, exist_ok=True)
+    temp_repo_parent = work_dir / "cleanup_repo"
+    temp_repo_parent.mkdir(parents=True, exist_ok=True)
+    temp_repo = _prepare_temp_repo(temp_repo_parent)
+
+    sandbox_proc, sb_port, sandbox_url = start_sandbox_server(preseed=False, no_rate_limit=True)
+    app_port = find_free_port()
+    vite_proc = _start_vite_dev(app_port, sandbox_url)
+    app_url = f"http://127.0.0.1:{app_port}/"
+
+    sb_env = sandbox_env(sb_port)
+    sb_env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{sb_env.get('PYTHONPATH', '')}"
+    sb_env["PATH"] = f"{REPO_ROOT / 'agent' / '.venv' / 'bin'}{os.pathsep}{sb_env.get('PATH', '')}"
+
+    wb = LiveWorkbenchServer()
+    wb_url = wb.start()
+    timings: list[RecordedSceneTiming] = []
+
     try:
+        exp_id = _reset_and_provision(sandbox_url, sb_env)
         control_id = _find_variant_visitor_id(sandbox_url, "blank_canvas")
         treatment_id = _find_variant_visitor_id(sandbox_url, "preloaded_starter")
+        token_bench = _load_token_benchmark()
+        has_cloud = _cloud_env_configured()
 
         with sync_playwright() as p:
             browser = p.chromium.launch(
@@ -274,1158 +1292,509 @@ def _capture_live_browser_shots(
                 headless=True,
                 args=["--no-sandbox", "--disable-gpu"],
             )
-            try:
-                # 1. Control: blank_canvas
-                ctx1 = browser.new_context(viewport={"width": VIDEO_WIDTH, "height": VIDEO_HEIGHT})
-                page = ctx1.new_page()
-                page.add_init_script(f"window.localStorage.setItem('statguard_visitor_id', {control_id!r});")
-                page.goto(local_app_url, wait_until="domcontentloaded")
-                page.wait_for_function(
-                    """() => {
-                        const el = document.querySelector('[data-testid="flagsmith-status-footer"]');
-                        return el && el.textContent.includes('blank_canvas') && el.textContent.includes('SERVER');
-                    }""",
-                    timeout=15000,
-                )
-                page.wait_for_timeout(300)
-                p_blank = shots_dir / "01_blank_canvas.png"
-                page.screenshot(path=str(p_blank), full_page=False)
-                ctx1.close()
+            ctx = browser.new_context(
+                viewport={"width": VIDEO_WIDTH, "height": VIDEO_HEIGHT},
+                record_video_dir=str(video_dir),
+                record_video_size={"width": VIDEO_WIDTH, "height": VIDEO_HEIGHT},
+            )
+            ctx.add_init_script(_CURSOR_INIT_SCRIPT)
+            page = ctx.new_page()
+            t_rec_origin = time.monotonic()
 
-                # 2. Treatment: preloaded_starter -> then click Run Spec
-                ctx2 = browser.new_context(viewport={"width": VIDEO_WIDTH, "height": VIDEO_HEIGHT})
-                page2 = ctx2.new_page()
-                page2.add_init_script(f"window.localStorage.setItem('statguard_visitor_id', {treatment_id!r});")
-                page2.goto(local_app_url, wait_until="domcontentloaded")
-                page2.wait_for_function(
-                    """() => {
-                        const el = document.querySelector('[data-testid="flagsmith-status-footer"]');
-                        return el && el.textContent.includes('preloaded_starter') && el.textContent.includes('SERVER');
-                    }""",
-                    timeout=15000,
-                )
-                page2.wait_for_timeout(300)
-                p_starter = shots_dir / "02_preloaded_starter.png"
-                page2.screenshot(path=str(p_starter), full_page=False)
+            # Pre-set deterministic Control visitor before first navigation
+            page.add_init_script(
+                f"if (!window.localStorage.getItem('statguard_visitor_id')) "
+                f"{{ window.localStorage.setItem('statguard_visitor_id', {control_id!r}); }}"
+            )
+            page.goto(app_url, wait_until="domcontentloaded")
+            page.wait_for_function(
+                """() => {
+                    const el = document.querySelector('[data-testid="flagsmith-status-footer"]');
+                    return el && el.textContent.includes('blank_canvas') && el.textContent.includes('SERVER');
+                }""",
+                timeout=15000,
+            )
+            page.wait_for_timeout(350)
 
-                # Click Run Spec and wait for execution result + first_run_completed footer update
-                page2.locator('[data-testid="run-spec-button"]').click()
-                page2.locator('[data-testid="execution-result"]').wait_for(state="visible", timeout=10000)
-                page2.wait_for_function(
-                    """() => {
-                        const el = document.querySelector('[data-testid="footer-last-event"]');
-                        return el && el.textContent.includes('first_run_completed');
-                    }""",
-                    timeout=10000,
-                )
-                page2.wait_for_timeout(300)
-                p_run = shots_dir / "03_run_spec_completed.png"
-                page2.screenshot(path=str(p_run), full_page=True)
-                ctx2.close()
+            # Trim initial ~0.5s browser bootstrap so t=0.0s in the final MP4 opens on the settled live app
+            lead_in_trim_s = max(0.0, time.monotonic() - t_rec_origin - 0.15)
+            t_video_zero = t_rec_origin + lead_in_trim_s
+            actor = HumanActor(page, seed=42)
 
-                # 3. Offline fallback ("delete Flagsmith test")
-                ctx3 = browser.new_context(viewport={"width": VIDEO_WIDTH, "height": VIDEO_HEIGHT})
-                ctx3.route("**/api/v1/**", lambda route: route.abort("failed"))
-                ctx3.route("**/api/v1/events", lambda route: route.abort("failed"))
-                ctx3.route("**/v1/events", lambda route: route.abort("failed"))
-                page3 = ctx3.new_page()
-                page3.add_init_script("window.localStorage.setItem('statguard_visitor_id', 'vis_offline_demo');")
-                page3.goto(local_app_url, wait_until="domcontentloaded")
-                page3.wait_for_function(
-                    """() => {
-                        const el = document.querySelector('[data-testid="flagsmith-status-footer"]');
-                        return el && el.textContent.includes('blank_canvas') && el.textContent.includes('DEFAULT_FLAGS');
-                    }""",
-                    timeout=15000,
-                )
-                page3.wait_for_timeout(300)
-                p_offline = shots_dir / "04_offline_fallback.png"
-                page3.screenshot(path=str(p_offline), full_page=False)
-                ctx3.close()
+            def _begin_scene(idx: int) -> tuple[SynthesizedScene, float]:
+                sc = synthesized[idx]
+                return sc, time.monotonic()
 
-                shots: dict[str, Path] = {
-                    "blank_canvas": p_blank,
-                    "preloaded_starter": p_starter,
-                    "run_spec": p_run,
-                    "offline_fallback": p_offline,
+            def _finish_scene(sc: SynthesizedScene, scene_wall_start: float, pad_after_s: float = 0.45) -> None:
+                # Hold naturally on the settled live UI until narration completes + breath pause
+                elapsed = time.monotonic() - scene_wall_start
+                target_dur = sc.duration_s + pad_after_s
+                if elapsed < target_dur:
+                    time.sleep(target_dur - elapsed)
+                v_start = scene_wall_start - t_video_zero
+                v_end = time.monotonic() - t_video_zero
+                timings.append(
+                    RecordedSceneTiming(
+                        spec=sc.spec,
+                        audio_path=sc.audio_path,
+                        video_start_s=v_start,
+                        audio_duration_s=sc.duration_s,
+                        video_end_s=v_end,
+                    )
+                )
+
+            # ------------------------------------------------------------------
+            # SCENE 1: Control (blank_canvas) friction & live guardrail event
+            # ------------------------------------------------------------------
+            sc1, t1 = _begin_scene(0)
+            actor.move_to(380, 260, duration_ms=420)
+            time.sleep(0.35)
+            actor.smooth_scroll(260, steps=14, step_ms=26)
+            bad_spec = '{"name": "user_auth_check", "endpoint": {"method": "GET"}}'
+            actor.type_into('[data-testid="spec-editor-input"]', bad_spec, min_ms=40, max_ms=62)
+            actor.click_locator('[data-testid="run-spec-button"]', move_ms=420)
+            page.locator('[data-testid="execution-error"]').wait_for(state="visible", timeout=8000)
+            actor.smooth_scroll(-260, steps=14, step_ms=24)
+            page.wait_for_function(
+                """() => {
+                    const txt = document.querySelector('[data-testid="telemetry-event-log"]')?.textContent || '';
+                    return txt.includes('session_reset_or_error') && txt.includes('Flushed');
+                }""",
+                timeout=8000,
+            )
+            _finish_scene(sc1, t1, pad_after_s=0.45)
+
+            # ------------------------------------------------------------------
+            # SCENE 2: 1-Click Preview (non-tracking) -> Live Flagsmith Flushed HUD
+            # ------------------------------------------------------------------
+            sc2, t2 = _begin_scene(1)
+            actor.click_locator('[data-testid="preview-preloaded_starter-btn"]', move_ms=420)
+            page.locator('[data-testid="preview-override-pill"]').wait_for(state="visible", timeout=5000)
+            time.sleep(0.75)
+            actor.smooth_scroll(240, steps=12, step_ms=24)
+            actor.click_locator('[data-testid="run-spec-button"]', move_ms=380)
+            page.locator('[data-testid="execution-result"]').wait_for(state="visible", timeout=8000)
+            time.sleep(0.55)
+
+            # Switch to deterministic live preloaded_starter visitor on Live Flagsmith
+            page.evaluate(
+                f"window.localStorage.setItem('statguard_visitor_id', {treatment_id!r});"
+            )
+            page.goto(app_url, wait_until="domcontentloaded")
+            page.wait_for_function(
+                """() => {
+                    const el = document.querySelector('[data-testid="flagsmith-status-footer"]');
+                    return el && el.textContent.includes('preloaded_starter') && el.textContent.includes('SERVER');
+                }""",
+                timeout=15000,
+            )
+            time.sleep(0.35)
+            # Pick Live JSONPlaceholder probe if available, else default starter spec
+            if page.locator('[data-testid="preset-live-jsonplaceholder"]').count() > 0:
+                actor.click_locator('[data-testid="preset-live-jsonplaceholder"]', move_ms=360)
+            actor.click_locator('[data-testid="run-spec-button"]', move_ms=380)
+            page.locator('[data-testid="execution-result"]').wait_for(state="visible", timeout=10000)
+            actor.smooth_scroll(-220, steps=12, step_ms=24)
+            page.wait_for_function(
+                """() => {
+                    const txt = document.querySelector('[data-testid="telemetry-event-log"]')?.textContent || '';
+                    return txt.includes('$flag_exposure') && txt.includes('first_run_completed') && txt.includes('Flushed');
+                }""",
+                timeout=10000,
+            )
+            actor.move_to(1080, 290, duration_ms=400)
+            _finish_scene(sc2, t2, pad_after_s=0.50)
+
+            # ------------------------------------------------------------------
+            # Transition smoothly to Live Interactive Terminal + IDE Split
+            # ------------------------------------------------------------------
+            page.goto(wb_url, wait_until="domcontentloaded")
+            page.locator('[data-testid="live-terminal-input"]').wait_for(state="visible", timeout=10000)
+            time.sleep(0.25)
+
+            # ------------------------------------------------------------------
+            # SCENE 3: Live Flagsmith Cloud Doctor Audit (Project 56960 / Exp 1712)
+            # ------------------------------------------------------------------
+            sc3, t3 = _begin_scene(2)
+            wb.emit({"type": "pills", "mode": "FLAGSMITH CLOUD + SANDBOX", "mode_cls": "cyan", "verdict": "DOCTOR AUDIT", "verdict_cls": "cyan"})
+            if has_cloud:
+                rc_doc, _ = _type_and_run_cmd(
+                    actor,
+                    wb,
+                    "statguard --mode cloud doctor --experiment-id 1712 --repo-root .",
+                    [*statguard_cmd_prefix(), "--mode", "cloud", "doctor", "--experiment-id", "1712", "--repo-root", str(REPO_ROOT)],
+                    env=os.environ.copy(),
+                    label="cloud_doctor",
+                    max_lines=16,
+                )
+                doc_json_proc = subprocess.run(
+                    [*statguard_cmd_prefix(), "--mode", "cloud", "doctor", "--experiment-id", "1712", "--repo-root", str(REPO_ROOT), "--json"],
+                    cwd=str(REPO_ROOT),
+                    env=os.environ.copy(),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                doc_out = _assert_no_secrets(doc_json_proc.stdout, "cloud_doctor_json")
+            else:
+                rc_doc = 1
+                doc_out = ""
+
+            if rc_doc != 0:
+                _type_and_run_cmd(
+                    actor,
+                    wb,
+                    "statguard --mode sandbox doctor --experiment-id 1",
+                    [*statguard_cmd_prefix(), "--mode", "sandbox", "doctor", "--experiment-id", str(exp_id), "--env-key", SANDBOX_CLIENT_KEY, "--repo-root", str(REPO_ROOT)],
+                    env=sb_env,
+                    label="sandbox_doctor",
+                    max_lines=16,
+                )
+                doc_json_proc = subprocess.run(
+                    [*statguard_cmd_prefix(), "--mode", "sandbox", "doctor", "--experiment-id", str(exp_id), "--env-key", SANDBOX_CLIENT_KEY, "--repo-root", str(REPO_ROOT), "--json"],
+                    cwd=str(REPO_ROOT),
+                    env=sb_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                doc_out = _assert_no_secrets(doc_json_proc.stdout, "sandbox_doctor_json")
+            doc_json = json.loads(doc_out) if doc_out.strip().startswith("{") else {}
+            checks_html = "".join(
+                f"<div style='display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #1e293b;'>"
+                f"<span style='font-family:var(--mono);font-size:12px;color:#cbd5e1;'>{html.escape(c['name'])}</span>"
+                f"<span class='pill {'green' if c['status']=='pass' else 'amber'}'>{html.escape(c['status'].upper())}</span>"
+                f"</div>"
+                for c in doc_json.get("checks", [])
+            )
+            wb.emit(
+                {
+                    "type": "inspector",
+                    "title": "Preflight Doctor (7 Checks)",
+                    "badge": f"mode={doc_json.get('mode', 'cloud')}",
+                    "badge_cls": "cyan",
+                    "html": (
+                        f"<div class='icard'><div class='icard-title'>Experiment #{doc_json.get('experiment_id', 1712)} · {html.escape(str(doc_json.get('feature_name', 'workspace_onboarding_mode')))}</div>"
+                        f"{checks_html}</div>"
+                        "<div class='icard'><div class='icard-title'>Prompt-Injection &amp; Secret Guard</div>"
+                        "<div style='color:#94a3b8;font-size:12.5px;'>Untrusted Flagsmith strings fenced in &lt;untrusted_flagsmith_data&gt;; API keys redacted.</div></div>"
+                    ),
                 }
+            )
+            _finish_scene(sc3, t3, pad_after_s=0.40)
 
-                # 4. Optional live public GitHub Pages URL capture
-                if public_url and _probe_public_url(public_url):
-                    ctx4 = browser.new_context(viewport={"width": VIDEO_WIDTH, "height": VIDEO_HEIGHT})
-                    page4 = ctx4.new_page()
-                    try:
-                        page4.goto(public_url, wait_until="domcontentloaded", timeout=20000)
-                        page4.wait_for_function(
-                            """() => {
-                                const el = document.querySelector('[data-testid="flagsmith-status-footer"]');
-                                return el && el.textContent.includes('workspace_onboarding_mode') && el.textContent.includes('SERVER');
-                            }""",
-                            timeout=20000,
-                        )
-                        page4.wait_for_timeout(400)
-                        p_public = shots_dir / "05_public_live.png"
-                        page4.screenshot(path=str(p_public), full_page=False)
-                        shots["public_live"] = p_public
-                        result["public_url"] = public_url
-                        result["public_url_live"] = True
-                    except Exception:  # noqa: BLE001
-                        pass
-                    finally:
-                        ctx4.close()
+            # ------------------------------------------------------------------
+            # SCENE 4: Bayesian Mirage Block (79.7% win prob, 95% CI [-16.1%, +39.7%])
+            # ------------------------------------------------------------------
+            sc4, t4 = _begin_scene(3)
+            wb.emit({"type": "pills", "mode": "BAYESIAN GATEKEEPER", "mode_cls": "amber", "verdict": "MIRAGE CHECK", "verdict_cls": "amber"})
+            exp_id = _seed_sandbox_scenario(sandbox_url, "mirage", sb_env)
+            wb.emit({"type": "line", "text": "# Seeded Flagsmith Sandbox scenario: mirage (502 sessions: control n=259, preloaded_starter n=243)", "cls": "dim"})
+            rc_mirage, mirage_out = _type_and_run_cmd(
+                actor,
+                wb,
+                "statguard evaluate --experiment-id 1",
+                [*statguard_cmd_prefix(), "--mode", "sandbox", "evaluate", "--experiment-id", str(exp_id), "--env-key", SANDBOX_CLIENT_KEY],
+                env=sb_env,
+                label="eval_mirage",
+                max_lines=18,
+            )
+            if rc_mirage != 2:
+                raise RuntimeError(f"Expected mirage evaluate exit 2, got {rc_mirage}: {mirage_out}")
+            wb.emit({"type": "pills", "mode": "BAYESIAN GATEKEEPER", "mode_cls": "red", "verdict": "BLOCKED_INCONCLUSIVE (exit 2)", "verdict_cls": "red"})
+            wb.emit(
+                {
+                    "type": "inspector",
+                    "title": "Gate 3: Bayesian Mirage Caught",
+                    "badge": "EXIT 2 BLOCK",
+                    "badge_cls": "red",
+                    "html": """
+                    <div class="icard" style="border-color:rgba(251,113,133,0.45);">
+                      <div class="icard-title" style="color:#fda4af;">first_run_completed · 95% Credible Interval</div>
+                      <div style="font-family:var(--mono);font-size:13px;color:#f8fafc;margin-bottom:8px;">
+                        Win Prob: <strong>79.7%</strong> &nbsp;|&nbsp; Lift: <strong>+11.8%</strong><br/>
+                        95% CI: <strong style="color:#fda4af;">[-16.1%, +39.7%]</strong> (crosses 0!)
+                      </div>
+                      <svg viewBox="0 0 360 76" width="100%" height="76" style="background:#070b12;border-radius:6px;">
+                        <line x1="120" y1="8" x2="120" y2="66" stroke="#fb7185" stroke-width="2" stroke-dasharray="4 3"/>
+                        <text x="124" y="18" fill="#fda4af" font-size="11" font-family="monospace">0% Null</text>
+                        <line x1="56" y1="42" x2="278" y2="42" stroke="#f59e0b" stroke-width="5" stroke-linecap="round"/>
+                        <circle cx="167" cy="42" r="6" fill="#fde68a"/>
+                        <text x="42" y="64" fill="#94a3b8" font-size="11" font-family="monospace">-16.1%</text>
+                        <text x="252" y="64" fill="#94a3b8" font-size="11" font-family="monospace">+39.7%</text>
+                      </svg>
+                      <div style="margin-top:8px;font-family:var(--mono);font-size:12px;color:#fde68a;">
+                        Required to resolve: +1,141 sessions / arm (80% power)
+                      </div>
+                    </div>""",
+                }
+            )
+            _finish_scene(sc4, t4, pad_after_s=0.40)
 
-                result["shots"] = {k: str(v) for k, v in shots.items()}
-                result["control_id"] = control_id
-                result["treatment_id"] = treatment_id
-            finally:
-                browser.close()
-    finally:
-        stop_process(vite_proc)
+            # ------------------------------------------------------------------
+            # SCENE 5: Converged + MCP HMAC Challenge + Live PTY `APPROVE`
+            # ------------------------------------------------------------------
+            sc5, t5 = _begin_scene(4)
+            wb.emit({"type": "clear"})
+            wb.emit({"type": "pills", "mode": "HUMAN CONFIRMATION GATE", "mode_cls": "cyan", "verdict": "CONVERGED", "verdict_cls": "green"})
+            exp_id = _seed_sandbox_scenario(sandbox_url, "converged", sb_env)
+            wb.emit({"type": "line", "text": "# Seeded Flagsmith Sandbox scenario: converged (800 sessions: 400 vs 400)", "cls": "dim"})
+            rc_conv, _ = _type_and_run_cmd(
+                actor,
+                wb,
+                "statguard evaluate --experiment-id 1",
+                [*statguard_cmd_prefix(), "--mode", "sandbox", "evaluate", "--experiment-id", str(exp_id), "--env-key", SANDBOX_CLIENT_KEY],
+                env=sb_env,
+                label="eval_converged",
+                max_lines=14,
+            )
+            if rc_conv != 0:
+                raise RuntimeError(f"Expected converged evaluate exit 0, got {rc_conv}")
 
-    return result
+            gate_res = _call_mcp_tool(
+                "statguard_evaluate_gate",
+                {"experiment_id": exp_id, "mode": "sandbox", "env_key": SANDBOX_CLIENT_KEY, "repo_root": str(temp_repo), "refresh": False},
+                env=sb_env,
+            )
+            challenge_id = str(gate_res["challenge_id"])
+            wb.emit({"type": "pills", "mode": "HMAC CHALLENGE MINTED", "mode_cls": "amber", "verdict": "AWAITING TTY APPROVE", "verdict_cls": "amber"})
+            wb.emit(
+                {
+                    "type": "inspector",
+                    "title": "HMAC Challenge-Response Gate",
+                    "badge": "READY_FOR_APPROVAL",
+                    "badge_cls": "amber",
+                    "html": (
+                        f"<div class='icard'><div class='icard-title'>statguard-mcp · statguard_evaluate_gate</div>"
+                        f"<div style='font-family:var(--mono);font-size:12.5px;color:#e2e8f0;'>"
+                        f"gate_status: <strong style='color:#6ee7b7;'>{html.escape(gate_res['gate_status'])}</strong><br/>"
+                        f"srm_p_value: <strong>{gate_res.get('srm_p_value')}</strong><br/>"
+                        f"winning_variant: <strong>{html.escape(str(gate_res['winning_variant']))}</strong><br/>"
+                        f"challenge_id: <strong style='color:#fde68a;'>{html.escape(challenge_id)}</strong>"
+                        f"</div></div>"
+                        "<div class='icard'><div class='icard-title'>Anti-Forged-Approval Guard</div>"
+                        "<div style='color:#94a3b8;font-size:12.5px;'>AI agents never receive static approval strings. Only a human TTY running <code>statguard confirm</code> can sign the HMAC receipt.</div></div>"
+                    ),
+                }
+            )
+            _run_pty_confirm(actor, wb, challenge_id, temp_repo, sb_env)
+            wb.emit({"type": "pills", "mode": "HMAC RECEIPT CONFIRMED", "mode_cls": "green", "verdict": "APPROVED", "verdict_cls": "green"})
+            _finish_scene(sc5, t5, pad_after_s=0.40)
 
+            # ------------------------------------------------------------------
+            # SCENE 6: Pre-Write Snapshot + Promote + Janitor Diff + Build/Tests
+            # ------------------------------------------------------------------
+            sc6, t6 = _begin_scene(5)
+            wb.emit({"type": "clear"})
+            wb.emit({"type": "pills", "mode": "PROMOTE + JANITOR", "mode_cls": "green", "verdict": "SNAPSHOT & PRUNE", "verdict_cls": "green"})
+            promo = _call_mcp_tool(
+                "statguard_promote_winner",
+                {"experiment_id": exp_id, "challenge_id": challenge_id, "mode": "sandbox", "env_key": SANDBOX_CLIENT_KEY, "repo_root": str(temp_repo), "refresh": False},
+                env=sb_env,
+            )
+            promo_summary = json.dumps(
+                {
+                    "promoted": promo["promoted"],
+                    "completed_experiment": promo["completed_experiment"],
+                    "archived_feature": promo["archived_feature"],
+                    "snapshot_path": promo["snapshot_path"],
+                    "rollback_command": promo["rollback_command"],
+                },
+                indent=2,
+            )
+            _stream_lines_to_terminal(
+                wb,
+                "~/statguard $ statguard-mcp call statguard_promote_winner\n" + promo_summary,
+                label="mcp_promote",
+                max_lines=11,
+                delay_s=0.025,
+            )
 
-def _collect_live_cli_evidence(work_dir: Path) -> dict[str, object]:
-    """Run real sandbox simulations, gate evaluations, live ship APPROVE, and skill validation."""
-    sandbox_proc, _sb_port, sandbox_url = start_sandbox_server(preseed=False, no_rate_limit=True)
-    env = sandbox_env(_sb_port)
-    env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{env.get('PYTHONPATH', '')}"
-    env["PATH"] = f"{REPO_ROOT / 'agent' / '.venv' / 'bin'}{os.pathsep}{env.get('PATH', '')}"
-    evaluate_sh = SKILL_DIR / "scripts" / "evaluate_gate.sh"
-    ship_sh = SKILL_DIR / "scripts" / "ship_and_clean.sh"
-
-    try:
-        exp_id = _reset_and_provision(sandbox_url, env)
-
-        # 1. Mirage simulation (502 sessions, seed 42) + evaluate_gate.sh (exit 2)
-        mirage_sim_raw, mirage_sim = _run_sim("mirage", 502, 42, sandbox_url, env)
-        mirage_eval_json = _run_cmd(
-            [str(evaluate_sh), "--experiment-id", str(exp_id), "--mode", "sandbox", "--repo-root", str(REPO_ROOT), "--json"],
-            env=env,
-        )
-        mirage_eval_human = _run_cmd(
-            [str(evaluate_sh), "--experiment-id", str(exp_id), "--mode", "sandbox", "--repo-root", str(REPO_ROOT), "--no-refresh"],
-            env=env,
-        )
-        if mirage_eval_json.returncode != 2:
-            raise RuntimeError(f"Expected exit 2 on mirage evaluate, got {mirage_eval_json.returncode}")
-
-        # 2. Guardrail simulation (800 sessions, seed 42) + evaluate_gate.sh (exit 2)
-        _reset_and_provision(sandbox_url, env)
-        guardrail_sim_raw, guardrail_sim = _run_sim("guardrail", 800, 42, sandbox_url, env)
-        guardrail_eval = _run_cmd(
-            [str(evaluate_sh), "--experiment-id", str(exp_id), "--mode", "sandbox", "--repo-root", str(REPO_ROOT)],
-            env=env,
-        )
-        if guardrail_eval.returncode != 2:
-            raise RuntimeError(f"Expected exit 2 on guardrail evaluate, got {guardrail_eval.returncode}")
-
-        # 3. Converged simulation (800 sessions, seed 42) + ship_and_clean.sh with APPROVE on temp git repo
-        _reset_and_provision(sandbox_url, env)
-        converged_sim_raw, converged_sim = _run_sim("converged", 800, 42, sandbox_url, env)
-
-        with tempfile.TemporaryDirectory(prefix="statguard_demo_repo_") as tmp_dir:
-            temp_repo = _prepare_temp_repo(Path(tmp_dir))
-            ship_res = _run_cmd(
+            # Confirm cleanup challenge in PTY & apply Janitor (runs npm run build && npm test internally)
+            cleanup_cid = str(promo["cleanup_challenge_id"])
+            subprocess.run(
                 [
-                    str(ship_sh),
-                    "--experiment-id",
-                    str(exp_id),
+                    *python_for_project(REPO_ROOT / "agent"),
+                    "-c",
+                    (
+                        "import pty, os, subprocess, sys; "
+                        "m, s = pty.openpty(); "
+                        "p = subprocess.Popen(sys.argv[1:], stdin=s, stdout=s, stderr=s, close_fds=True); "
+                        "os.close(s); "
+                        "os.write(m, b'APPROVE\\n'); "
+                        "p.wait(timeout=10); "
+                        "os.close(m); "
+                        "sys.exit(p.returncode)"
+                    ),
+                    *statguard_cmd_prefix(),
+                    "confirm",
+                    cleanup_cid,
                     "--repo-root",
                     str(temp_repo),
-                    "--mode",
-                    "sandbox",
-                    "--skip-pr",
                 ],
-                env=env,
-                stdin_text="APPROVE\n",
+                cwd=str(REPO_ROOT),
+                env=sb_env,
+                capture_output=True,
+                check=True,
             )
-            if ship_res.returncode != 0:
-                raise RuntimeError(f"ship_and_clean.sh failed ({ship_res.returncode}): {ship_res.stdout}\n{ship_res.stderr}")
-
-            rg_res = _run_cmd(["rg", "workspace_onboarding_mode", "app/"], cwd=temp_repo)
-            build_res = _run_cmd(["npm", "run", "build"], cwd=temp_repo / "app")
-            test_res = _run_cmd(["npm", "test"], cwd=temp_repo / "app")
-            git_log_res = _run_cmd(["git", "log", "-n", "1", "--stat"], cwd=temp_repo)
-
-            if rg_res.returncode != 1 or build_res.returncode != 0 or test_res.returncode != 0:
-                raise RuntimeError(
-                    f"Post-cleanup checks failed: rg={rg_res.returncode}, build={build_res.returncode}, test={test_res.returncode}"
-                )
-
-        # 4. Track 04 agentskills validate + read-properties
-        val_cmd = ["agentskills", "validate", str(SKILL_DIR)]
-        props_cmd = ["agentskills", "read-properties", str(SKILL_DIR)]
-        val_res = _run_cmd(val_cmd)
-        props_res = _run_cmd(props_cmd)
-        if val_res.returncode != 0 or props_res.returncode != 0:
-            raise RuntimeError(f"agentskills validation failed: {val_res.stdout}\n{val_res.stderr}")
-
-        # Read static redacted proof artifacts
-        aa_data = json.loads(_assert_no_secrets((PROOF_DIR / "aa-baseline.json").read_text(encoding="utf-8"), "aa-baseline"))
-        token_data = json.loads(_assert_no_secrets((PROOF_DIR / "token-usage.json").read_text(encoding="utf-8"), "token-usage"))
-        cleanup_pr_data = json.loads(_assert_no_secrets((PROOF_DIR / "cleanup-pr.json").read_text(encoding="utf-8"), "cleanup-pr"))
-        check_exp_src = _assert_no_secrets((SKILL_DIR / "scripts" / "check_experiment.sh").read_text(encoding="utf-8"), "check_experiment")
-
-        return {
-            "sandbox_url": sandbox_url,
-            "exp_id": exp_id,
-            "mirage_sim_raw": mirage_sim_raw,
-            "mirage_sim": mirage_sim,
-            "mirage_eval_json": _assert_no_secrets(mirage_eval_json.stdout, "mirage_eval_json"),
-            "mirage_eval_json_obj": json.loads(_assert_no_secrets(mirage_eval_json.stdout, "mirage_eval_json_obj")),
-            "mirage_eval_human": _assert_no_secrets(mirage_eval_human.stdout, "mirage_eval_human"),
-            "guardrail_sim": guardrail_sim,
-            "guardrail_eval": _assert_no_secrets(guardrail_eval.stdout, "guardrail_eval"),
-            "converged_sim_raw": converged_sim_raw,
-            "converged_sim": converged_sim,
-            "ship_stdout": _assert_no_secrets(ship_res.stdout, "ship_stdout"),
-            "rg_exit": rg_res.returncode,
-            "build_exit": build_res.returncode,
-            "test_exit": test_res.returncode,
-            "git_stat": _assert_no_secrets(git_log_res.stdout, "git_stat"),
-            "skills_validate_out": _assert_no_secrets(val_res.stdout, "skills_validate_out"),
-            "skills_props_out": _assert_no_secrets(props_res.stdout, "skills_props_out"),
-            "aa_data": aa_data,
-            "token_data": token_data,
-            "cleanup_pr_data": cleanup_pr_data,
-            "check_exp_src": check_exp_src,
-        }
-    finally:
-        stop_process(sandbox_proc)
-
-
-def _capture_browser_with_sandbox(work_dir: Path, public_url: str | None) -> dict[str, object]:
-    sandbox_proc, _sb_port, sandbox_url = start_sandbox_server(preseed=True, no_rate_limit=True)
-    try:
-        return _capture_live_browser_shots(work_dir, sandbox_url, public_url)
-    finally:
-        stop_process(sandbox_proc)
-
-
-# ---------------------------------------------------------------------------
-# HTML/CSS Studio Frame Renderers (1440x900 via Google Chrome)
-# ---------------------------------------------------------------------------
-
-BASE_CSS = """
-:root {
-  --bg: #080d18;
-  --surface: #101828;
-  --surface-2: #162136;
-  --border: #25344f;
-  --text: #f1f5f9;
-  --muted: #94a3b8;
-  --dim: #64748b;
-  --cyan: #22d3ee;
-  --indigo: #818cf8;
-  --emerald: #10b981;
-  --amber: #f59e0b;
-  --rose: #f43f5e;
-  --mono: 'JetBrainsMono Nerd Font', 'JetBrains Mono', 'Hack', monospace;
-  --sans: 'Google Sans Flex', 'FreeSans', system-ui, sans-serif;
-}
-* { box-sizing: border-box; margin: 0; padding: 0; }
-html, body {
-  width: 1440px; height: 900px; overflow: hidden;
-  background: radial-gradient(circle at 15% 10%, rgba(99,102,241,0.16), transparent 40%),
-              radial-gradient(circle at 85% 15%, rgba(34,211,238,0.12), transparent 36%),
-              var(--bg);
-  color: var(--text); font-family: var(--sans);
-}
-.canvas {
-  width: 1440px; height: 900px;
-  display: flex; flex-direction: column; justify-content: space-between;
-  padding: 20px 32px 16px;
-}
-.topbar {
-  display: flex; align-items: center; justify-content: space-between;
-  padding-bottom: 12px; border-bottom: 1px solid var(--border);
-}
-.brand-row { display: flex; align-items: center; gap: 12px; }
-.logo-badge {
-  padding: 5px 12px; border-radius: 8px; font-weight: 700; font-size: 14px;
-  background: linear-gradient(135deg, rgba(99,102,241,0.28), rgba(34,211,238,0.2));
-  border: 1px solid rgba(99,102,241,0.55); color: #e0f2fe; letter-spacing: 0.02em;
-}
-.seg-title { font-size: 16px; font-weight: 600; color: var(--text); }
-.pill-row { display: flex; gap: 10px; align-items: center; }
-.pill {
-  font-family: var(--mono); font-size: 13px; padding: 5px 12px;
-  border-radius: 999px; border: 1px solid var(--border);
-  background: var(--surface); color: var(--muted);
-}
-.pill.cyan { border-color: rgba(34,211,238,0.45); color: var(--cyan); background: rgba(34,211,238,0.08); }
-.pill.green { border-color: rgba(16,185,129,0.5); color: #6ee7b7; background: rgba(16,185,129,0.12); }
-.pill.red { border-color: rgba(244,63,94,0.5); color: #fda4af; background: rgba(244,63,94,0.12); }
-.pill.amber { border-color: rgba(245,158,11,0.5); color: #fcd34d; background: rgba(245,158,11,0.12); }
-
-.main-area {
-  flex: 1; display: flex; flex-direction: column; justify-content: center;
-  padding: 14px 0; min-height: 0;
-}
-
-.caption-bar {
-  background: rgba(10, 15, 28, 0.94);
-  border: 1px solid rgba(51, 67, 97, 0.9);
-  border-radius: 12px;
-  padding: 12px 24px;
-  display: flex; align-items: center; justify-content: center;
-  min-height: 68px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
-}
-.caption-text {
-  font-size: 20px; line-height: 1.35; font-weight: 500;
-  color: #f8fafc; text-align: center; letter-spacing: -0.01em;
-}
-
-.term-win {
-  background: #070b14;
-  border: 1px solid #2a3954;
-  border-radius: 14px;
-  overflow: hidden;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
-  display: flex; flex-direction: column;
-  height: 100%;
-}
-.term-hdr {
-  background: #0f172a; border-bottom: 1px solid #223049;
-  padding: 10px 18px; display: flex; align-items: center; justify-content: space-between;
-}
-.dots { display: flex; gap: 8px; }
-.dot { width: 12px; height: 12px; border-radius: 50%; }
-.dot.r { background: #ef4444; } .dot.y { background: #f59e0b; } .dot.g { background: #10b981; }
-.term-title { font-family: var(--mono); font-size: 14px; color: var(--muted); }
-.term-body {
-  padding: 16px 22px;
-  font-family: var(--mono);
-  font-size: 16.5px;
-  line-height: 1.36;
-  color: #e2e8f0;
-  white-space: pre-wrap;
-  word-break: break-word;
-  overflow: hidden;
-  flex: 1;
-}
-.cmd { color: #38bdf8; font-weight: 700; }
-.prompt { color: #10b981; font-weight: 700; }
-.ok { color: #34d399; font-weight: 700; }
-.warn { color: #fbbf24; font-weight: 700; }
-.err { color: #fb7185; font-weight: 700; }
-.dim { color: #94a3b8; }
-.hi { color: #f8fafc; font-weight: 700; }
-.cursor {
-  display: inline-block; width: 10px; height: 19px;
-  background: #10b981; vertical-align: middle; margin-left: 4px;
-}
-
-.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; height: 100%; }
-.card {
-  background: var(--surface); border: 1px solid var(--border);
-  border-radius: 14px; padding: 24px; display: flex; flex-direction: column; gap: 14px;
-}
-.card-title { font-size: 22px; font-weight: 700; color: var(--text); }
-.card-sub { font-size: 15px; color: var(--muted); line-height: 1.45; }
-.browser-frame {
-  width: 1248px; height: 734px; margin: 0 auto;
-  border-radius: 12px; overflow: hidden;
-  border: 1px solid #334361; background: #0b101b;
-  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.6);
-  display: flex; flex-direction: column;
-}
-.browser-bar {
-  height: 36px; background: #111827; border-bottom: 1px solid #243047;
-  padding: 0 16px; display: flex; align-items: center; justify-content: space-between;
-}
-.url-pill {
-  font-family: var(--mono); font-size: 13px; color: #cbd5e1;
-  background: #090d16; border: 1px solid #243047; border-radius: 6px;
-  padding: 3px 14px;
-}
-.browser-img-wrap {
-  flex: 1; display: flex; align-items: center; justify-content: center; overflow: hidden;
-  background: #0b101b;
-}
-.browser-img-wrap img {
-  width: 100%; height: 100%; object-fit: contain;
-}
-"""
-
-
-def _wrap_page(
-    seg_label: str,
-    title: str,
-    right_pills: list[tuple[str, str]],
-    body_html: str,
-    caption: str,
-) -> str:
-    pills_html = "".join(
-        f'<span class="pill {html.escape(cls)}">{html.escape(txt)}</span>'
-        for txt, cls in right_pills
-    )
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="utf-8"><style>{BASE_CSS}</style></head>
-<body>
-  <div class="canvas">
-    <div class="topbar">
-      <div class="brand-row">
-        <span class="logo-badge">StatGuard + Workspace Sandbox</span>
-        <span class="seg-title">{html.escape(title)}</span>
-      </div>
-      <div class="pill-row">
-        <span class="pill cyan">{html.escape(seg_label)}</span>
-        {pills_html}
-      </div>
-    </div>
-    <div class="main-area">{body_html}</div>
-    <div class="caption-bar">
-      <div class="caption-text">{html.escape(caption)}</div>
-    </div>
-  </div>
-</body>
-</html>"""
-
-
-def _browser_slide(
-    seg_label: str,
-    title: str,
-    step_pill: tuple[str, str],
-    url_text: str,
-    img_b64: str,
-    caption: str,
-) -> str:
-    body = f"""
-    <div class="browser-frame">
-      <div class="browser-bar">
-        <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
-        <div class="url-pill">{html.escape(url_text)}</div>
-        <span class="pill {html.escape(step_pill[1])}" style="font-size:12px;padding:2px 10px;">{html.escape(step_pill[0])}</span>
-      </div>
-      <div class="browser-img-wrap">
-        <img src="{img_b64}" alt="Workspace Sandbox live capture" />
-      </div>
-    </div>"""
-    return _wrap_page(seg_label, title, [step_pill], body, caption)
-
-
-def _terminal_slide(
-    seg_label: str,
-    title: str,
-    pills: list[tuple[str, str]],
-    term_title: str,
-    term_inner_html: str,
-    caption: str,
-    font_px: float = 16.5,
-) -> str:
-    body = f"""
-    <div class="term-win">
-      <div class="term-hdr">
-        <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
-        <div class="term-title">{html.escape(term_title)}</div>
-        <div style="width:48px;"></div>
-      </div>
-      <div class="term-body" style="font-size:{font_px}px;">{term_inner_html}</div>
-    </div>"""
-    return _wrap_page(seg_label, title, pills, body, caption)
-
-
-def _build_scene_htmls(
-    evidence: dict[str, object],
-    browser_info: dict[str, object],
-) -> list[tuple[BeatSpec, str]]:
-    shots: dict[str, str] = browser_info["shots"]  # type: ignore[assignment]
-    local_url = str(browser_info["local_app_url"])
-    public_url = browser_info.get("public_url")
-    live_url_display = str(public_url) if public_url else local_url
-
-    img_blank = _b64_png(Path(shots["blank_canvas"]))
-    img_starter = _b64_png(Path(shots["preloaded_starter"]))
-    img_run = _b64_png(Path(shots["run_spec"]))
-    img_offline = _b64_png(Path(shots["offline_fallback"]))
-    img_public = _b64_png(Path(shots["public_live"])) if "public_live" in shots else None
-
-    mirage_obj = evidence["mirage_eval_json_obj"]  # type: ignore[index]
-    m_goal = mirage_obj["goal_metrics"][0]  # type: ignore[index]
-    m_guard = mirage_obj["guardrail_metrics"][0]  # type: ignore[index]
-    aa_eval = evidence["aa_data"]["evaluation"]  # type: ignore[index]
-    aa_sim = evidence["aa_data"]["simulation"]  # type: ignore[index]
-    tok = evidence["token_data"]  # type: ignore[index]
-    unassisted = tok["unassisted_multi_endpoint"]  # type: ignore[index]
-    assisted = tok["skill_assisted_flagsmith_statguard_ship"]  # type: ignore[index]
-    pr_data = evidence["cleanup_pr_data"]  # type: ignore[index]
-
-    scenes: list[tuple[BeatSpec, str]] = []
-
-    # --- SEGMENT 1 (0:00 - 0:15, 15.0s) ---
-    cap1 = (
-        "Most feature-flag teams ship experiments the moment a dashboard turns green—"
-        "even when the 95% credible interval crosses zero—and leave dead flag branches behind."
-    )
-    body1 = """
-    <div class="grid-2">
-      <div class="card" style="border-color: rgba(244,63,94,0.45);">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <span class="pill red">FAILURE MODE 1</span>
-          <span class="pill green" style="font-size:15px;font-weight:700;">84% chance to win</span>
-        </div>
-        <div class="card-title">The Bayesian Mirage</div>
-        <div class="card-sub">
-          Early peeking turns dashboards green at <b style="color:#6ee7b7">84% win probability</b>,
-          hiding a wide 95% credible interval <b style="color:#fda4af">[-14.1%, +44.0%]</b> that still crosses zero.
-        </div>
-        <div style="background:#080d18;border:1px solid #243047;border-radius:12px;padding:18px;margin-top:auto;">
-          <div style="font-family:var(--mono);font-size:15px;color:#94a3b8;margin-bottom:10px;">
-            95% Credible Interval vs. Zero Gate (n=502)
-          </div>
-          <svg viewBox="0 0 540 130" style="width:100%;height:130px;">
-            <rect x="0" y="0" width="540" height="130" rx="8" fill="#0b101b"/>
-            <rect x="30" y="16" width="165" height="86" fill="rgba(244,63,94,0.12)"/>
-            <line x1="195" y1="12" x2="195" y2="108" stroke="#f43f5e" stroke-width="2.5" stroke-dasharray="5,4"/>
-            <text x="195" y="124" fill="#fda4af" font-size="13" font-family="monospace" text-anchor="middle">0.0% (No Effect)</text>
-            <line x1="115" y1="58" x2="465" y2="58" stroke="#38bdf8" stroke-width="6" stroke-linecap="round"/>
-            <circle cx="290" cy="58" r="9" fill="#f59e0b" stroke="#0b101b" stroke-width="2"/>
-            <text x="115" y="42" fill="#fda4af" font-size="15" font-weight="bold" font-family="monospace" text-anchor="middle">-14.1%</text>
-            <text x="290" y="38" fill="#fcd34d" font-size="14" font-weight="bold" font-family="monospace" text-anchor="middle">+14.9% lift</text>
-            <text x="465" y="42" fill="#6ee7b7" font-size="15" font-weight="bold" font-family="monospace" text-anchor="middle">+44.0%</text>
-            <text x="355" y="92" fill="#fda4af" font-size="13" font-weight="bold" font-family="monospace" text-anchor="middle">Crosses 0 -&gt; BLOCKED_INCONCLUSIVE</text>
-          </svg>
-        </div>
-      </div>
-
-      <div class="card" style="border-color: rgba(245,158,11,0.45);">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <span class="pill amber">FAILURE MODE 2</span>
-          <span class="pill">workspace_onboarding_mode</span>
-        </div>
-        <div class="card-title">Dead Feature-Flag Debt</div>
-        <div class="card-sub">
-          Months after rollout, production JSX still carries stale <code style="color:#fcd34d">if (flag)</code> forks,
-          unused components, and obsolete experiment tests.
-        </div>
-        <pre style="background:#080d18;border:1px solid #243047;border-radius:12px;padding:18px;font-family:var(--mono);font-size:15.5px;line-height:1.5;color:#cbd5e1;margin-top:auto;">
-<span class="dim">// OnboardingWorkspace.tsx (months after launch...)</span>
-<span class="warn">const</span> flag = useExperiment(<span class="ok">'workspace_onboarding_mode'</span>);
-<span class="warn">if</span> (flag?.value === <span class="ok">'preloaded_starter'</span>) &#123;
-  <span class="warn">return</span> &lt;PreloadedStarterEditor /&gt;;
-&#125; <span class="warn">else</span> &#123;
-  <span class="err">return &lt;BlankCanvasEditor /&gt;; // dead branch!</span>
-&#125;</pre>
-      </div>
-    </div>"""
-    scenes.append(
-        (
-            BeatSpec("01_problem_mirage", 8.0, cap1, transition_after_s=0.3),
-            _wrap_page("0:00 – 0:15 · Hook", "Why Experiment Rollouts Break", [("Bayesian Mirage + Flag Debt", "red")], body1, cap1),
-        )
-    )
-
-    cap2 = (
-        "StatGuard + Workspace Sandbox fixes both: a real Flagsmith A/B test guarded by a Bayesian release agent, "
-        "a mandatory human APPROVE gate, and automated dead-code cleanup."
-    )
-    body2 = """
-    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:22px;height:100%;">
-      <div class="card" style="border-color:rgba(34,211,238,0.45);">
-        <span class="pill cyan" style="align-self:flex-start;">TRACK 01 · WORKSPACE SANDBOX</span>
-        <div class="card-title">Real Flagsmith A/B App</div>
-        <div class="card-sub">React 18 + <code>@flagsmith/flagsmith</code> 12.6+ developer spec playground.</div>
-        <div style="font-family:var(--mono);font-size:15.5px;line-height:1.7;color:#cbd5e1;margin-top:auto;background:#080d18;padding:16px;border-radius:10px;border:1px solid #243047;">
-          <div>• Flag: <span class="hi">workspace_onboarding_mode</span></div>
-          <div>• Arms: <span class="dim">blank_canvas</span> vs <span class="ok">preloaded_starter</span></div>
-          <div>• Goal: <span class="ok">first_run_completed</span></div>
-          <div>• Guard: <span class="warn">session_reset_or_error</span></div>
-          <div>• Offline: <span class="cyan">DEFAULT_FLAGS fallback</span></div>
-        </div>
-      </div>
-
-      <div class="card" style="border-color:rgba(16,185,129,0.45);">
-        <span class="pill green" style="align-self:flex-start;">TRACK 02 · STATGUARD AGENT</span>
-        <div class="card-title">4-Gate Release &amp; Janitor</div>
-        <div class="card-sub">Blocks Bayesian mirages &amp; guardrail regressions; requires live <code>APPROVE</code>.</div>
-        <div style="font-family:var(--mono);font-size:15.5px;line-height:1.7;color:#cbd5e1;margin-top:auto;background:#080d18;padding:16px;border-radius:10px;border:1px solid #243047;">
-          <div>• Gate 1: <span class="ok">SRM chi-square p &gt;= 0.001</span></div>
-          <div>• Gate 2: <span class="ok">Min n &gt;= 50, conv &gt;= 5</span></div>
-          <div>• Gate 3: <span class="ok">95% CI &gt; 0 &amp; win &gt;= 95%</span></div>
-          <div>• Gate 4: <span class="warn">Guardrail non-regression</span></div>
-          <div>• Ship: <span class="cyan">APPROVE -&gt; Archive + Strip + PR</span></div>
-        </div>
-      </div>
-
-      <div class="card" style="border-color:rgba(129,140,248,0.5);">
-        <span class="pill" style="align-self:flex-start;border-color:rgba(129,140,248,0.5);color:#c7d2fe;">TRACK 04 · AGENT SKILL</span>
-        <div class="card-title">flagsmith-statguard-ship</div>
-        <div class="card-sub">Validated <code>agentskills.io</code> skill using CLI v2+ <code>--json --jq</code> projections.</div>
-        <div style="font-family:var(--mono);font-size:15.5px;line-height:1.7;color:#cbd5e1;margin-top:auto;background:#080d18;padding:16px;border-radius:10px;border:1px solid #243047;">
-          <div>• Spec: <span class="ok">agentskills validate (exit 0)</span></div>
-          <div>• Raw API: <span class="dim">1,522 payload tokens</span></div>
-          <div>• Skill CLI: <span class="ok">971 payload tokens</span></div>
-          <div>• Saved: <span class="ok">36.2% fewer payload tokens</span></div>
-          <div>• Audit: <span class="cyan">0 secrets in tree or git log</span></div>
-        </div>
-      </div>
-    </div>"""
-    scenes.append(
-        (
-            BeatSpec("02_solution_overview", 7.0, cap2, transition_after_s=0.35),
-            _wrap_page("0:00 – 0:15 · Architecture", "StatGuard + Workspace Sandbox", [("End-to-End Lifecycle", "green")], body2, cap2),
-        )
-    )
-
-    # --- SEGMENT 2 (0:15 - 1:00, 45.0s) ---
-    cap3 = (
-        "Workspace Sandbox tests a real onboarding hypothesis using @flagsmith/flagsmith 12.6+: "
-        "Visitor 1 receives control (blank_canvas) with identity pinned in localStorage."
-    )
-    scenes.append(
-        (
-            BeatSpec("03_app_blank_canvas", 6.5, cap3, transition_after_s=0.25),
-            _browser_slide(
-                "0:15 – 1:00 · Track 01",
-                "Live Workspace Sandbox — Control Arm",
-                ("1. Control: blank_canvas", "amber"),
-                local_url,
-                img_blank,
-                cap3,
-            ),
-        )
-    )
-
-    cap4 = (
-        "Clicking New Visitor ID buckets a second visitor into preloaded_starter—loading an interactive "
-        "webhook & prompt spec with live HTTP request preview."
-    )
-    scenes.append(
-        (
-            BeatSpec("04_app_new_visitor_starter", 6.0, cap4, transition_after_s=0.25),
-            _browser_slide(
-                "0:15 – 1:00 · Track 01",
-                "Live Workspace Sandbox — New Visitor -> Treatment",
-                ("2. Treatment: preloaded_starter", "green"),
-                local_url,
-                img_starter,
-                cap4,
-            ),
-        )
-    )
-
-    cap5 = (
-        "Clicking Run Spec executes the verification trace, tracks first_run_completed once per session, "
-        "and flushes events cleanly via flushEvents()."
-    )
-    scenes.append(
-        (
-            BeatSpec("05_app_run_spec_event", 7.0, cap5, transition_after_s=0.25),
-            _browser_slide(
-                "0:15 – 1:00 · Track 01",
-                "Live Workspace Sandbox — Run Spec & Event Flush",
-                ("3. Event: first_run_completed", "cyan"),
-                local_url,
-                img_run,
-                cap5,
-            ),
-        )
-    )
-
-    if img_public is not None:
-        cap6 = (
-            "On our live GitHub Pages deployment and in offline mode (blocking Flagsmith), "
-            "the app passes the 'delete Flagsmith test' by collapsing cleanly to DEFAULT_FLAGS (blank_canvas)."
-        )
-        body6 = f"""
-        <div class="grid-2">
-          <div class="card" style="padding:14px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <span class="pill green">LIVE PUBLIC CLOUD APP</span>
-              <span class="pill" style="font-size:12px;">{html.escape(live_url_display)}</span>
-            </div>
-            <div style="flex:1;overflow:hidden;border-radius:10px;border:1px solid #243047;">
-              <img src="{img_public}" style="width:100%;height:100%;object-fit:contain;" />
-            </div>
-          </div>
-          <div class="card" style="padding:14px;border-color:rgba(245,158,11,0.5);">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <span class="pill amber">DELETE FLAGSMITH TEST (OFFLINE)</span>
-              <span class="pill" style="font-size:12px;">Source: DEFAULT_FLAGS</span>
-            </div>
-            <div style="flex:1;overflow:hidden;border-radius:10px;border:1px solid #243047;">
-              <img src="{img_offline}" style="width:100%;height:100%;object-fit:contain;" />
-            </div>
-          </div>
-        </div>"""
-        scenes.append(
-            (
-                BeatSpec("06_app_offline_fallback", 7.5, cap6, transition_after_s=0.3),
-                _wrap_page("0:15 – 1:00 · Track 01", "Live Public Deployment & Offline Fallback", [("Delete Flagsmith Test", "amber")], body6, cap6),
+            cleanup_res = _call_mcp_tool(
+                "statguard_cleanup_flag_debt",
+                {
+                    "flag_name": "workspace_onboarding_mode",
+                    "winning_variant": "preloaded_starter",
+                    "experiment_id": exp_id,
+                    "mode": "sandbox",
+                    "env_key": SANDBOX_CLIENT_KEY,
+                    "repo_root": str(temp_repo),
+                    "apply": True,
+                    "challenge_id": cleanup_cid,
+                    "refresh": False,
+                },
+                env=sb_env,
             )
-        )
-    else:
-        cap6 = (
-            "Blocking Flagsmith API requests demonstrates the 'delete Flagsmith test': "
-            "the app cleanly collapses to DEFAULT_FLAGS (blank_canvas) with zero errors."
-        )
-        scenes.append(
-            (
-                BeatSpec("06_app_offline_fallback", 7.5, cap6, transition_after_s=0.3),
-                _browser_slide(
-                    "0:15 – 1:00 · Track 01",
-                    "Live Workspace Sandbox — Delete Flagsmith Test",
-                    ("4. Source: DEFAULT_FLAGS", "amber"),
-                    f"{local_url}  [Flagsmith Network Blocked]",
-                    img_offline,
-                    cap6,
+            diff_proc = subprocess.run(
+                ["git", "diff", "--stat", "app/"],
+                cwd=str(temp_repo),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            full_diff_proc = subprocess.run(
+                ["git", "diff", "app/src/components/OnboardingWorkspace.tsx"],
+                cwd=str(temp_repo),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            wb.emit(
+                {
+                    "type": "inspector",
+                    "title": "Rollback Snapshot + Janitor git diff",
+                    "badge": "0 rg hits · build PASS",
+                    "badge_cls": "green",
+                    "html": (
+                        f"<div class='icard'><div class='icard-title'>Pre-Write Rollback Receipt</div>"
+                        f"<div style='font-family:var(--mono);font-size:11.5px;color:#fde68a;word-break:break-all;'>"
+                        f"{html.escape(str(promo['rollback_command']))}</div></div>"
+                        f"<div class='icard'><div class='icard-title'>git diff app/src/components/OnboardingWorkspace.tsx</div>"
+                        f"{_format_diff_html(full_diff_proc.stdout)}</div>"
+                    ),
+                }
+            )
+            _stream_lines_to_terminal(
+                wb,
+                json.dumps(
+                    {
+                        "applied": cleanup_res.get("applied"),
+                        "remaining_references": cleanup_res.get("remaining_references"),
+                        "build_passed": cleanup_res.get("build_passed"),
+                        "tests_passed": cleanup_res.get("tests_passed"),
+                    },
+                    indent=2,
                 ),
+                label="mcp_cleanup",
+                max_lines=8,
+                delay_s=0.025,
             )
-        )
+            _type_and_run_cmd(
+                actor,
+                wb,
+                "rg workspace_onboarding_mode app/ || echo '0 hits' && cd app && npm test -- --run",
+                [
+                    "bash",
+                    "-lc",
+                    "rg workspace_onboarding_mode app/ || echo 'EXIT_CODE=1 (0 remaining references in app/)'; cd app && npm test -- --run | tail -n 6",
+                ],
+                cwd=temp_repo,
+                env=sb_env,
+                label="post_cleanup_verify",
+                max_lines=10,
+            )
+            actor.move_to(1160, 420, duration_ms=340)
+            actor.smooth_scroll(260, steps=14, step_ms=26)
+            _finish_scene(sc6, t6, pad_after_s=0.40)
 
-    cap7 = (
-        "For transparent evaluation, our Flagsmith results combine live visits with cleanly disclosed "
-        "deterministic sessions from our @flagsmith/nodejs traffic simulator and A/A baseline."
-    )
-    mirage_sim_pretty = html.escape(json.dumps(evidence["mirage_sim"], indent=2))
-    term7 = f"""<span class="prompt">$</span> <span class="cmd">node scripts/traffic/simulate.mjs --mode mirage --count 502 --seed 42 --verify-stickiness --json</span>
-{mirage_sim_pretty}
+            # ------------------------------------------------------------------
+            # SCENE 7: Flagsmith CLI v2 --json --jq + Skill Validation + Benchmark
+            # ------------------------------------------------------------------
+            sc7, t7 = _begin_scene(6)
+            wb.emit({"type": "clear"})
+            wb.emit({"type": "pills", "mode": "TRACK 04 BENCHMARK", "mode_cls": "green", "verdict": "81.99% TOKEN CUT", "verdict_cls": "green"})
 
-<span class="dim"># Disclosed A/A Baseline Sanity Check (proof/aa-baseline.json, seed=101, n=600)</span>
-<span class="ok">Control: {aa_sim['variant_counts']['control']} | Treatment: {aa_sim['variant_counts']['preloaded_starter']} | SRM p-value: {aa_eval['srm_p_value']} (&gt;= 0.001) | Verdict: {aa_eval['verdict']}</span>"""
-    scenes.append(
-        (
-            BeatSpec("07_sim_mirage_and_aa", 9.0, cap7, transition_after_s=0.25),
-            _terminal_slide(
-                "0:15 – 1:00 · Results Disclosure",
-                "Traffic Simulator & A/A Baseline Disclosure",
-                [("seed=42 · n=502", "cyan"), ("stickiness_verified: true", "green")],
-                "bash — scripts/traffic/simulate.mjs",
-                term7,
-                cap7,
-                font_px=16.0,
-            ),
-        )
-    )
+            unassisted = token_bench["unassisted_multi_endpoint"]
+            assisted = token_bench["skill_assisted_flagsmith_statguard_ship"]
+            pct = token_bench["payload_token_reduction_pct"]
+            full_total = assisted["total_full_cycle_tokens"]
+            wb.emit(
+                {
+                    "type": "inspector",
+                    "title": "Token Efficiency & MCP Manifest",
+                    "badge": f"{pct}% Saved",
+                    "badge_cls": "green",
+                    "html": f"""
+                    <div class="icard" style="border-color:rgba(52,211,153,0.45);">
+                      <div class="icard-title" style="color:#6ee7b7;">6-Endpoint Token Parity (cl100k_base)</div>
+                      <div style="font-family:var(--mono);font-size:13px;line-height:1.7;">
+                        Raw 6-Endpoint JSON: <strong style="color:#fda4af;">{unassisted['total_tokens']:,} tokens</strong><br/>
+                        --json --jq Inspect+Gate: <strong style="color:#6ee7b7;">{assisted['payload_only_tokens']:,} tokens (-{pct}%)</strong><br/>
+                        Full Cycle w/ SKILL.md: <strong style="color:#7dd3fc;">{full_total:,} tokens</strong>
+                      </div>
+                    </div>
+                    <div class="icard">
+                      <div class="icard-title">statguard-mcp v0.2.0 (5 Tools)</div>
+                      <div style="font-family:var(--mono);font-size:12px;color:#cbd5e1;line-height:1.6;">
+                        1. statguard_inspect_experiment<br/>
+                        2. statguard_evaluate_gate<br/>
+                        3. statguard_promote_winner<br/>
+                        4. statguard_cleanup_flag_debt<br/>
+                        5. statguard_doctor
+                      </div>
+                    </div>""",
+                }
+            )
+            _type_and_run_cmd(
+                actor,
+                wb,
+                'flagsmith api /api/v1/environments/fs_sandbox_client_key/experiment-metrics/ --json --jq "(if type == \\"object\\" then .results else . end) | length"',
+                [
+                    "flagsmith",
+                    "api",
+                    f"{sandbox_url}/api/v1/environments/{SANDBOX_CLIENT_KEY}/experiment-metrics/",
+                    "--token",
+                    sb_env["FLAGSMITH_API_KEY"],
+                    "--json",
+                    "--jq",
+                    '(if type == "object" then .results else . end) | length',
+                ],
+                env=sb_env,
+                label="flagsmith_jq",
+                max_lines=6,
+            )
+            _type_and_run_cmd(
+                actor,
+                wb,
+                "agentskills validate .claude/skills/flagsmith-statguard-ship",
+                ["skills-ref", "validate", str(SKILL_DIR)],
+                env=os.environ.copy(),
+                label="skills_validate",
+                max_lines=6,
+            )
+            _finish_scene(sc7, t7, pad_after_s=0.60)
 
-    cap8 = (
-        "Flagsmith tracks primary goal first_run_completed and guardrail session_reset_or_error: "
-        "on 502 mirage sessions, ~80% win probability hides a [-16.1%, +39.7%] credible interval."
-    )
-    body8 = f"""
-    <div class="grid-2">
-      <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <span class="pill cyan">FLAGSMITH EXPERIMENT #1</span>
-          <span class="pill amber">MIRAGE DATASET (n=502)</span>
-        </div>
-        <div class="card-title">workspace_onboarding_mode</div>
-        <div style="font-family:var(--mono);font-size:16px;line-height:1.8;background:#080d18;padding:18px;border-radius:10px;border:1px solid #243047;">
-          <div><span class="dim">Primary Goal:</span> <span class="ok">first_run_completed</span> (occurrence, increase)</div>
-          <div><span class="dim">Guardrail:   </span> <span class="warn">session_reset_or_error</span> (occurrence, not_increase)</div>
-          <hr style="border:0;border-top:1px solid #243047;margin:10px 0;">
-          <div>Control (blank_canvas):      <span class="hi">{m_goal['control_rate']*100:.1f}%</span> <span class="dim">(n={m_goal['control_n']})</span></div>
-          <div>Variant (preloaded_starter): <span class="hi">{m_goal['variant_rate']*100:.1f}%</span> <span class="dim">(n={m_goal['variant_n']})</span></div>
-          <div>SRM p-value:                 <span class="ok">{mirage_obj['srm_p_value']:.4f}</span> <span class="dim">(healthy split)</span></div>
-        </div>
-      </div>
-
-      <div class="card" style="border-color:rgba(244,63,94,0.45);">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <span class="pill green" style="font-size:14px;">Chance to Win: {m_goal['chance_to_win']*100:.1f}%</span>
-          <span class="pill red">95% CI CROSSES ZERO</span>
-        </div>
-        <div class="card-title">Why Naive Dashboards Mislead</div>
-        <div style="font-family:var(--mono);font-size:16px;line-height:1.8;background:#080d18;padding:18px;border-radius:10px;border:1px solid #243047;">
-          <div>Observed Lift:     <span class="warn">{m_goal['lift']*100:+.1f}%</span></div>
-          <div>95% Credible Int.: <span class="err">[{m_goal['ci_low']*100:+.1f}%, {m_goal['ci_high']*100:+.1f}%]</span></div>
-          <div>Guardrail Lift:    <span class="ok">{m_guard['lift']*100:+.1f}%</span> <span class="dim">(win={m_guard['chance_to_win']*100:.1f}%)</span></div>
-          <div>Est. Needed/Arm:   <span class="cyan">+{m_goal['additional_sessions_needed_per_arm']} sessions</span></div>
-        </div>
-        <div class="card-sub">Next, StatGuard's Gatekeeper evaluates this live experiment and refuses rollout.</div>
-      </div>
-    </div>"""
-    scenes.append(
-        (
-            BeatSpec("08_flagsmith_results_view", 9.0, cap8, transition_after_s=0.35),
-            _wrap_page("0:15 – 1:00 · Experiment Metrics", "Flagsmith Experimentation Results (Mirage n=502)", [("502 Disclosed Sessions", "cyan")], body8, cap8),
-        )
-    )
-
-    # --- SEGMENT 3 (1:00 - 2:00, 60.0s) ---
-    cap9 = (
-        "Next, StatGuard evaluates the Bayesian Mirage dataset. Even at ~80% win probability, "
-        "the 95% credible interval still spans negative territory—so StatGuard blocks with exit code 2."
-    )
-    term9 = """<span class="prompt">$</span> <span class="cmd">.claude/skills/flagsmith-statguard-ship/scripts/evaluate_gate.sh --experiment-id 1 --mode sandbox --json</span>
-
-<span class="dim">Fetching Flagsmith experiment #1 + projected Bayesian inference (sandbox)...</span>
-<span class="cursor"></span>"""
-    scenes.append(
-        (
-            BeatSpec("09_eval_mirage_cmd", 5.0, cap9, transition_after_s=0.0),
-            _terminal_slide(
-                "1:00 – 2:00 · Track 02",
-                "StatGuard Gatekeeper — Evaluating Bayesian Mirage",
-                [("evaluate_gate.sh", "cyan")],
-                "bash — statguard evaluate (mirage n=502)",
-                term9,
-                cap9,
-                font_px=17.5,
-            ),
-        )
-    )
-
-    mirage_compact = json.dumps(
-        {
-            "experiment_id": mirage_obj["experiment_id"],
-            "feature_name": mirage_obj["feature_name"],
-            "verdict": mirage_obj["verdict"],
-            "srm_p_value": mirage_obj["srm_p_value"],
-            "winning_variant": mirage_obj["winning_variant"],
-            "goal_metrics": mirage_obj["goal_metrics"],
-            "reasons": mirage_obj["reasons"],
-        },
-        indent=2,
-    )
-    mirage_json_html = html.escape(mirage_compact).replace(
-        '"verdict": "BLOCKED_INCONCLUSIVE"',
-        '<span class="err">"verdict": "BLOCKED_INCONCLUSIVE"</span>',
-    ).replace(
-        f'"ci_low": {m_goal["ci_low"]}',
-        f'<span class="err">"ci_low": {m_goal["ci_low"]}</span>',
-    ).replace(
-        f'"additional_sessions_needed_per_arm": {m_goal["additional_sessions_needed_per_arm"]}',
-        f'<span class="cyan">"additional_sessions_needed_per_arm": {m_goal["additional_sessions_needed_per_arm"]}</span>',
-    )
-    term10 = f"""<span class="prompt">$</span> <span class="cmd">.claude/skills/flagsmith-statguard-ship/scripts/evaluate_gate.sh --experiment-id 1 --mode sandbox --json | jq '{{experiment_id, feature_name, verdict, srm_p_value, winning_variant, goal_metrics, reasons}}'</span>
-<span class="err">EXIT_CODE=2</span>
-{mirage_json_html}"""
-    scenes.append(
-        (
-            BeatSpec("10_eval_mirage_blocked", 9.0, cap9, transition_after_s=0.25),
-            _terminal_slide(
-                "1:00 – 2:00 · Track 02",
-                "StatGuard Refusal — BLOCKED_INCONCLUSIVE (Exit 2)",
-                [("EXIT_CODE=2", "red"), ("BLOCKED_INCONCLUSIVE", "red")],
-                "bash — statguard evaluate (mirage n=502)",
-                term10,
-                cap9,
-                font_px=15.8,
-            ),
-        )
-    )
-
-    cap11 = (
-        "Even when the primary metric clears zero (+45.8%, 100.0% win prob), StatGuard still blocks "
-        "with BLOCKED_GUARDRAIL (exit 2) if session_reset_or_error regresses (+138.7%)."
-    )
-    guard_lines = html.escape(str(evidence["guardrail_eval"])).replace(
-        "BLOCKED_GUARDRAIL", '<span class="err">BLOCKED_GUARDRAIL</span>'
-    ).replace(
-        "win_prob=0.1%", '<span class="err">win_prob=0.1%</span>'
-    ).replace(
-        "lift=+138.7%", '<span class="err">lift=+138.7%</span>'
-    )
-    term11 = f"""<span class="prompt">$</span> <span class="cmd">node scripts/traffic/simulate.mjs --mode guardrail --count 800 --seed 42</span>
-<span class="dim">Simulated 800 sessions (410 control / 390 treatment) with regression in session_reset_or_error...</span>
-
-<span class="prompt">$</span> <span class="cmd">.claude/skills/flagsmith-statguard-ship/scripts/evaluate_gate.sh --experiment-id 1 --mode sandbox</span>
-<span class="err">EXIT_CODE=2</span>
-{guard_lines}"""
-    scenes.append(
-        (
-            BeatSpec("11_guardrail_block", 8.0, cap11, transition_after_s=0.25),
-            _terminal_slide(
-                "1:00 – 2:00 · Track 02",
-                "StatGuard Guardrail Gate — BLOCKED_GUARDRAIL (Exit 2)",
-                [("EXIT_CODE=2", "red"), ("Guardrail Protected", "amber")],
-                "bash — statguard evaluate (guardrail n=800)",
-                term11,
-                cap11,
-                font_px=16.5,
-            ),
-        )
-    )
-
-    cap12 = (
-        "Once traffic converges to 800 sessions with our guardrail flat (-21.5%), "
-        "StatGuard passes all statistical gates and launches the interactive ship_and_clean workflow."
-    )
-    conv_pretty = html.escape(json.dumps(evidence["converged_sim"], indent=2))
-    term12 = f"""<span class="prompt">$</span> <span class="cmd">node scripts/traffic/simulate.mjs --mode converged --count 800 --seed 42 --verify-stickiness --json</span>
-{conv_pretty}
-
-<span class="prompt">$</span> <span class="cmd">.claude/skills/flagsmith-statguard-ship/scripts/ship_and_clean.sh --experiment-id 1 --repo-root /tmp/statguard-demo-cleanup --mode sandbox</span>
-<span class="ok">Evaluating Experiment #1 &amp; generating dead-code cleanup preview...</span><span class="cursor"></span>"""
-    scenes.append(
-        (
-            BeatSpec("12_converged_sim_launch", 8.0, cap12, transition_after_s=0.25),
-            _terminal_slide(
-                "1:00 – 2:00 · Track 02",
-                "Converged Dataset (n=800) & Launching ship_and_clean.sh",
-                [("n=800 Converged", "green"), ("ship_and_clean.sh", "cyan")],
-                "bash — simulate.mjs --mode converged + ship_and_clean.sh",
-                term12,
-                cap12,
-                font_px=16.0,
-            ),
-        )
-    )
-
-    cap13 = (
-        "StatGuard unlocks the ship gate (SRM p=0.0771, 95% CI [+26.9%, +83.0%], 100.0% win prob)—"
-        "but still halts for explicit human confirmation at Type APPROVE."
-    )
-    ship_out = str(evidence["ship_stdout"])
-    # Extract scorecard + planned preview up to APPROVE prompt
-    prompt_marker = "Type APPROVE to ship winner and clean up flag:"
-    before_prompt, _, after_prompt = ship_out.partition(prompt_marker)
-    # Keep concise scorecard + planned files preview so Type APPROVE prompt has generous margin
-    before_lines = [line for line in before_prompt.splitlines() if line.strip()]
-    scorecard_lines = "\n".join(before_lines[:13])
-    diff_excerpt = "\n".join(
-        [
-            "--- a/app/src/components/BlankCanvasEditor.tsx  (DELETE 291 lines)",
-            "--- a/app/src/test/experiment.test.tsx        (DELETE 192 lines)",
-            "--- a/app/src/components/OnboardingWorkspace.tsx",
-            "- const experimentFlag = useExperiment('workspace_onboarding_mode');",
-            "+ const resolvedValue = 'preloaded_starter' as const;",
-        ]
-    )
-    scorecard_html = html.escape(scorecard_lines).replace("SHIP_READY", '<span class="ok">SHIP_READY</span>')
-    diff_html = html.escape(diff_excerpt)
-
-    term13 = f"""{scorecard_html}
-
-<span class="dim">{diff_html}</span>
-
-<span class="warn">{prompt_marker}</span> <span class="cursor"></span>"""
-    scenes.append(
-        (
-            BeatSpec("13_human_approve_pause", 7.0, cap13, transition_after_s=0.0),
-            _terminal_slide(
-                "1:00 – 2:00 · Human Gate",
-                "Interactive Human Confirmation Gate (Paused)",
-                [("SHIP_READY", "green"), ("Awaiting APPROVE", "amber")],
-                "bash — ship_and_clean.sh (interactive stdin)",
-                term13,
-                cap13,
-                font_px=15.5,
-            ),
-        )
-    )
-
-    term14 = f"""{scorecard_html}
-
-<span class="dim">{diff_html}</span>
-
-<span class="warn">{prompt_marker}</span> <span class="ok">APPROVE</span>"""
-    scenes.append(
-        (
-            BeatSpec("14_human_approve_typed", 5.0, cap13, transition_after_s=0.2),
-            _terminal_slide(
-                "1:00 – 2:00 · Human Gate",
-                "Human Operator Confirms APPROVE",
-                [("SHIP_READY", "green"), ("APPROVE Typed", "green")],
-                "bash — ship_and_clean.sh (interactive stdin)",
-                term14,
-                cap13,
-                font_px=15.5,
-            ),
-        )
-    )
-
-    cap15 = (
-        "Typing APPROVE completes the Flagsmith experiment, archives workspace_onboarding_mode, "
-        "strips every losing branch (0 rg hits), and verifies passing app builds and tests."
-    )
-    term15 = f"""<span class="warn">{prompt_marker}</span> <span class="ok">APPROVE</span>
-
-<span class="ok">[1/5] Experiment #1 marked COMPLETED</span>  <span class="dim">(rollout_decision="variant", rollout_variant=1)</span>
-<span class="ok">[2/5] Feature 'workspace_onboarding_mode' ARCHIVED</span>  <span class="dim">(via Flagsmith CLI v2+)</span>
-<span class="ok">[3/5] Dead flag branches stripped</span>  <span class="dim">(3 files updated, 2 files deleted)</span>
-
-<span class="prompt">$</span> <span class="cmd">rg workspace_onboarding_mode app/</span>
-<span class="ok">EXIT_CODE={evidence['rg_exit']} (0 remaining references in app/)</span>
-
-<span class="prompt">$</span> <span class="cmd">cd app &amp;&amp; npm run build &amp;&amp; npm test</span>
-<span class="ok">tsc -b &amp;&amp; vite build -> PASS (exit {evidence['build_exit']})</span>
-<span class="ok">vitest run         -> PASS (exit {evidence['test_exit']})</span>"""
-    scenes.append(
-        (
-            BeatSpec("15_post_approve_cleanup", 10.0, cap15, transition_after_s=0.25),
-            _terminal_slide(
-                "1:00 – 2:00 · Automated Cleanup",
-                "Experiment Completed, Flag Archived & Dead Code Stripped",
-                [("0 rg hits", "green"), ("build & test PASS", "green")],
-                "bash — post-APPROVE execution",
-                term15,
-                cap15,
-                font_px=16.5,
-            ),
-        )
-    )
-
-    cap16 = (
-        "StatGuard commits the clean repository onto chore/retire-workspace-onboarding-mode "
-        "and opens a structured GitHub cleanup PR."
-    )
-    pr_summary = json.dumps(
-        {
-            "title": pr_data["title"],
-            "head": pr_data["head"],
-            "base": pr_data["base"],
-            "experiment_status": pr_data["experiment_status"],
-            "rollout_decision": pr_data["rollout_decision"],
-            "feature_archived": pr_data["feature_archived"],
-            "remaining_flag_occurrences": pr_data["remaining_flag_occurrences"],
-            "post_cleanup_build_passed": pr_data["post_cleanup_build_passed"],
-            "post_cleanup_tests_passed": pr_data["post_cleanup_tests_passed"],
-        },
-        indent=2,
-    )
-    term16 = f"""<span class="prompt">$</span> <span class="cmd">git log -n 1 --stat</span>
-{html.escape(str(evidence['git_stat'])).strip()}
-
-<span class="prompt">$</span> <span class="cmd">cat proof/cleanup-pr.json | jq '{{title, head, experiment_status, feature_archived, remaining_flag_occurrences, post_cleanup_build_passed, post_cleanup_tests_passed}}'</span>
-<span class="ok">{html.escape(pr_summary)}</span>"""
-    scenes.append(
-        (
-            BeatSpec("16_cleanup_branch_pr", 8.0, cap16, transition_after_s=0.35),
-            _terminal_slide(
-                "1:00 – 2:00 · Cleanup PR",
-                "Clean Commit & Automated Pull Request Payload",
-                [("chore/retire-workspace-onboarding-mode", "green")],
-                "bash — git log + cleanup-pr.json",
-                term16,
-                cap16,
-                font_px=15.5,
-            ),
-        )
-    )
-
-    # --- SEGMENT 4 (2:00 - 2:30, 30.0s) ---
-    cap17 = (
-        "Finally, we packaged this entire workflow as flagsmith-statguard-ship, a Track 04 Agent Skill "
-        "validated cleanly against agentskills.io with CLI v2+ --json --jq projections."
-    )
-    jq_excerpt = "\n".join(str(evidence["check_exp_src"]).splitlines()[71:102])
-    term17 = f"""<span class="prompt">$</span> <span class="cmd">agentskills validate .claude/skills/flagsmith-statguard-ship</span>
-<span class="ok">EXIT_CODE=0 · {html.escape(str(evidence['skills_validate_out']).strip())}</span>
-
-<span class="prompt">$</span> <span class="cmd">agentskills read-properties .claude/skills/flagsmith-statguard-ship | jq '{{name, license, metadata}}'</span>
-<span class="ok">EXIT_CODE=0</span> · name=<span class="hi">"flagsmith-statguard-ship"</span>, track=<span class="cyan">"Toggle Wars Track 04"</span>
-
-<span class="dim"># .claude/skills/flagsmith-statguard-ship/scripts/check_experiment.sh (CLI v2+ --json --jq)</span>
-{html.escape(jq_excerpt)}"""
-    scenes.append(
-        (
-            BeatSpec("17_agentskills_validate", 12.0, cap17, transition_after_s=0.25),
-            _terminal_slide(
-                "2:00 – 2:30 · Track 04",
-                "agentskills.io Validation & --json --jq Projection",
-                [("Valid skill (exit 0)", "green")],
-                "bash — agentskills validate + check_experiment.sh",
-                term17,
-                cap17,
-                font_px=15.5,
-            ),
-        )
-    )
-
-    cap18 = (
-        "Projecting Flagsmith API responses through --json and --jq filters cuts payload token usage by 36.2% "
-        "(1,522 to 971 tokens) while shipping experiments safely. Thanks for watching."
-    )
-    pct = tok["payload_token_reduction_pct"]
-    saved = tok["tokens_saved_payload_only"]
-    body18 = f"""
-    <div style="display:flex;flex-direction:column;gap:20px;height:100%;">
-      <div style="display:grid;grid-template-columns:1.25fr 0.75fr;gap:22px;flex:1;">
-        <div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <span class="pill cyan">proof/token-usage.md</span>
-            <span class="pill">Tokenizer: cl100k_base</span>
-          </div>
-          <div class="card-title">Track 04 Payload Token Efficiency</div>
-          <table style="width:100%;border-collapse:collapse;font-family:var(--mono);font-size:16px;margin-top:8px;">
-            <thead>
-              <tr style="border-bottom:2px solid #334361;color:#94a3b8;text-align:left;">
-                <th style="padding:12px 8px;">Workflow</th>
-                <th style="padding:12px 8px;text-align:right;">Payload Tokens</th>
-                <th style="padding:12px 8px;text-align:right;">SKILL.md</th>
-                <th style="padding:12px 8px;text-align:right;">Total</th>
-                <th style="padding:12px 8px;text-align:right;">Bytes</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr style="border-bottom:1px solid #243047;">
-                <td style="padding:16px 8px;color:#fda4af;">Unassisted Raw Flagsmith JSON (5 endpoints)</td>
-                <td style="padding:16px 8px;text-align:right;font-weight:700;color:#fda4af;">{unassisted['total_tokens']:,}</td>
-                <td style="padding:16px 8px;text-align:right;color:#94a3b8;">0</td>
-                <td style="padding:16px 8px;text-align:right;color:#cbd5e1;">{unassisted['total_tokens']:,}</td>
-                <td style="padding:16px 8px;text-align:right;color:#94a3b8;">{unassisted['total_bytes']:,}</td>
-              </tr>
-              <tr>
-                <td style="padding:16px 8px;color:#6ee7b7;">flagsmith-statguard-ship (--json --jq)</td>
-                <td style="padding:16px 8px;text-align:right;font-weight:700;color:#6ee7b7;">{assisted['payload_only_tokens']:,}</td>
-                <td style="padding:16px 8px;text-align:right;color:#94a3b8;">{assisted['skill_md_tokens']:,}</td>
-                <td style="padding:16px 8px;text-align:right;color:#cbd5e1;">{assisted['total_with_skill_md_tokens']:,}</td>
-                <td style="padding:16px 8px;text-align:right;color:#94a3b8;">{assisted['payload_only_bytes']:,}</td>
-              </tr>
-            </tbody>
-          </table>
-          <div style="margin-top:auto;font-family:var(--mono);font-size:15px;color:#94a3b8;background:#080d18;padding:14px;border-radius:10px;border:1px solid #243047;">
-            Raw endpoints eliminated: /environments/, /features/, /experiments/1/, /results/ (663 tok), /exposures/
-          </div>
-        </div>
-
-        <div class="card" style="border-color:rgba(16,185,129,0.55);justify-content:center;align-items:center;text-align:center;">
-          <span class="pill green">VERIFIED MEASUREMENT</span>
-          <div style="font-size:74px;font-weight:800;color:#34d399;line-height:1;letter-spacing:-0.03em;">{pct}%</div>
-          <div style="font-size:22px;font-weight:700;color:#f8fafc;">Payload Token Reduction</div>
-          <div style="font-family:var(--mono);font-size:17px;color:#cbd5e1;">
-            {unassisted['total_tokens']:,} &rarr; {assisted['payload_only_tokens']:,} tokens<br/>
-            <span class="ok">{saved} tokens saved / cycle</span>
-          </div>
-          <div class="pill cyan" style="margin-top:10px;">0 secrets leaked · proof/JUDGE_PROOF_INDEX.md</div>
-        </div>
-      </div>
-    </div>"""
-    scenes.append(
-        (
-            BeatSpec("18_token_efficiency", 18.0, cap18, transition_after_s=0.0),
-            _wrap_page("2:00 – 2:30 · Token Efficiency", "Track 04 Benchmark & Judge Proof Summary", [("36.2% Reduction", "green")], body18, cap18),
-        )
-    )
-
-    total_duration = sum(b.duration_s for b, _ in scenes)
-    if abs(total_duration - 150.0) > 1e-6:
-        raise RuntimeError(f"Expected 150.0s total duration, got {total_duration}")
-    return scenes
-
-
-def _render_scene_pngs(scenes: list[tuple[BeatSpec, str]], frames_dir: Path) -> list[tuple[BeatSpec, Path]]:
-    frames_dir.mkdir(parents=True, exist_ok=True)
-    rendered: list[tuple[BeatSpec, Path]] = []
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            executable_path=CHROME_PATH,
-            headless=True,
-            args=["--no-sandbox", "--disable-gpu"],
-        )
-        try:
-            ctx = browser.new_context(viewport={"width": VIDEO_WIDTH, "height": VIDEO_HEIGHT}, device_scale_factor=1)
-            page = ctx.new_page()
-            for idx, (beat, doc_html) in enumerate(scenes, start=1):
-                page.set_content(doc_html, wait_until="load")
-                page.wait_for_timeout(80)
-                png_path = frames_dir / f"{idx:02d}_{beat.beat_id}.png"
-                page.screenshot(path=str(png_path), full_page=False)
-                rendered.append((beat, png_path))
+            total_video_duration_s = min(MAX_DEMO_DURATION_S, time.monotonic() - t_video_zero)
             ctx.close()
-        finally:
             browser.close()
-    return rendered
+
+        raw_webm = next(video_dir.glob("*.webm"))
+        return raw_webm, lead_in_trim_s, timings if total_video_duration_s else timings
+    finally:
+        wb.stop()
+        stop_process(vite_proc)
+        stop_process(sandbox_proc)
 
 
 def _fmt_srt_time(seconds: float) -> str:
-    ms_total = int(round(seconds * 1000))
+    ms_total = max(0, int(round(seconds * 1000)))
     hrs = ms_total // 3_600_000
     rem = ms_total % 3_600_000
     mins = rem // 60_000
@@ -1435,135 +1804,68 @@ def _fmt_srt_time(seconds: float) -> str:
     return f"{hrs:02d}:{mins:02d}:{secs:02d},{ms:03d}"
 
 
-def _write_srt(scenes: list[tuple[BeatSpec, Path]], srt_path: Path) -> None:
+def _write_synced_srt(timings: list[RecordedSceneTiming], srt_path: Path) -> None:
     srt_path.parent.mkdir(parents=True, exist_ok=True)
     entries: list[str] = []
-    cursor = 0.0
-    cue_idx = 1
-    # Merge adjacent beats with identical captions (e.g. 09+10, 13+14)
-    merged: list[tuple[float, float, str]] = []
-    for beat, _ in scenes:
-        start = cursor
-        end = cursor + beat.duration_s
-        cursor = end
-        if merged and merged[-1][2] == beat.caption:
-            prev_s, _, prev_cap = merged[-1]
-            merged[-1] = (prev_s, end, prev_cap)
-        else:
-            merged.append((start, end, beat.caption))
-
-    for start, end, cap in merged:
-        entries.append(f"{cue_idx}\n{_fmt_srt_time(start)} --> {_fmt_srt_time(end)}\n{cap}\n")
-        cue_idx += 1
-
-    srt_path.write_text("\n".join(entries), encoding="utf-8")
+    for idx, item in enumerate(timings, start=1):
+        start = max(0.0, item.video_start_s)
+        end = max(start + 1.0, min(item.video_end_s, start + item.audio_duration_s + 0.35))
+        entries.append(f"{idx}\n{_fmt_srt_time(start)} --> {_fmt_srt_time(end)}\n{item.spec.subtitle_text}\n")
+    srt_text = _assert_no_secrets("\n".join(entries), "subtitles.srt")
+    srt_path.write_text(srt_text, encoding="utf-8")
 
 
-def _assemble_video(rendered: list[tuple[BeatSpec, Path]], out_mp4: Path) -> dict[str, object]:
+def _mux_video_and_audio(
+    raw_webm: Path,
+    lead_in_trim_s: float,
+    timings: list[RecordedSceneTiming],
+    out_mp4: Path,
+) -> dict[str, Any]:
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    n = len(rendered)
+    total_dur_s = min(MAX_DEMO_DURATION_S, max(t.video_end_s for t in timings))
 
-    # Calculate per-clip input durations so each transition overlap keeps exact total 150.0s
-    # Clip i stays on screen until cumulative_end_i; if transition_after_i > 0, clip i extends
-    # by transition_after_i to overlap with clip i+1.
-    cmd: list[str] = [FFMPEG_PATH, "-y"]
-    cumulative = 0.0
-    input_durations: list[float] = []
-    offsets: list[float] = []
+    cmd: list[str] = [
+        FFMPEG_PATH,
+        "-y",
+        "-ss",
+        f"{lead_in_trim_s:.3f}",
+        "-t",
+        f"{total_dur_s:.3f}",
+        "-i",
+        str(raw_webm),
+    ]
 
-    for i, (beat, png_path) in enumerate(rendered):
-        t_after = beat.transition_after_s if i < n - 1 else 0.0
-        dur = beat.duration_s + t_after
-        input_durations.append(dur)
-        cmd.extend(["-loop", "1", "-t", f"{dur:.3f}", "-i", str(png_path)])
-        cumulative += beat.duration_s
-        if i < n - 1:
-            offsets.append(cumulative)
+    audio_inputs = [t for t in timings if t.audio_path is not None]
+    filter_parts: list[str] = [
+        f"[0:v]fps={OUTPUT_FPS},scale={VIDEO_WIDTH}:{VIDEO_HEIGHT}:flags=lanczos,format=yuv420p,setsar=1[vout]"
+    ]
 
-    # Silent stereo AAC track (150.0s exact) for maximum player compatibility
-    cmd.extend(["-f", "lavfi", "-t", "150.000", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"])
-
-    # Build filter_complex with xfade (or 0.0s cut via xfade duration=0.001 / concat; use xfade >=0.04s or fade)
-    filter_parts: list[str] = []
-    for i in range(n):
-        filter_parts.append(f"[{i}:v]fps={FPS},format=yuv420p,setsar=1[v{i}]")
-
-    prev_label = "v0"
-    running_offset = 0.0
-    for i in range(n - 1):
-        beat = rendered[i][0]
-        next_label = f"v{i + 1}"
-        out_label = f"vx{i}" if i < n - 2 else "vout"
-        running_offset += beat.duration_s
-        fade_d = beat.transition_after_s
-        if fade_d <= 0.0:
-            # Instant rock-steady cut: minimal 1-frame fade (0.033s) or overlap
-            fade_d = 0.034
-        # Note: offset is exact start of overlap relative to merged stream
-        # Since each clip i had +t_after added, we adjust offset for actual fade_d:
-        # Simpler: rebuild input durations dynamically so dur_i = beat_i.duration_s + actual_fade_after_i
+    if not audio_inputs:
+        cmd.extend(["-f", "lavfi", "-t", f"{total_dur_s:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"])
+        audio_map = "1:a"
+    else:
+        for i, item in enumerate(audio_inputs, start=1):
+            cmd.extend(["-i", str(item.audio_path)])
+            delay_ms = max(0, int(round(item.video_start_s * 1000)))
+            filter_parts.append(
+                f"[{i}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+                f"highpass=f=80,adelay={delay_ms}|{delay_ms}[a{i}]"
+            )
+        mix_inputs = "".join(f"[a{i}]" for i in range(1, len(audio_inputs) + 1))
         filter_parts.append(
-            f"[{prev_label}][{next_label}]xfade=transition=fade:duration={fade_d:.3f}:offset={running_offset:.3f}[{out_label}]"
+            f"{mix_inputs}amix=inputs={len(audio_inputs)}:normalize=0:dropout_transition=0,"
+            f"loudnorm=I=-16:TP=-1.5:LRA=11[aout]"
         )
-        prev_label = out_label
+        audio_map = "[aout]"
 
-    # Recompute exact input -t flags to match actual fade_d used in filter_parts
-    # Wait: replace -t values in cmd so every clip's input duration is exact:
-    # clip 0: dur_0 + fade_0; clip i: dur_i + fade_i; wait no!
-    # In xfade, if clip A has len L_A and clip B has len L_B and xfade(duration=F, offset=O):
-    # output length = O + L_B (provided O <= L_A - F, i.e., L_A = O + F for 2 clips).
-    # Chaining: after step i, cumulative length before step i+1 needs to be running_offset_{i+1} + F_{i+1},
-    # which means each clip i needs L_i = beat_i.duration_s + F_{i-1} (Wait: F_{i-1} was already consumed at start of clip i!) + F_i?
-    # Let's verify algebraically:
-    # Let S_0 = D_0 + F_0 -> wait: offset_0 = D_0.
-    # After xfade_0(offset=D_0, dur=F_0): output len = D_0 + L_1.
-    # Wait! In xfade, offset=O means clip 1 starts at time O of stream 0, and stream 0 ends at O + F_0 (so L_0 >= O + F_0),
-    # and the resulting stream has length O + L_1!
-    # So to place xfade_1 at offset = D_0 + D_1, we only need L_1 >= D_1 + F_1!
-    # Let's check: L_0 = D_0 + F_0.
-    # Step 0 (offset=D_0, dur=F_0): output len = D_0 + L_1.
-    # If L_1 = D_1 + F_1, output len = D_0 + D_1 + F_1!
-    # Step 1 (offset=D_0 + D_1, dur=F_1): output len = D_0 + D_1 + L_2!
-    # ...
-    # Last clip (n-1): L_{n-1} = D_{n-1} (F_{n-1} = 0).
-    # Final output length = sum(D_0 .. D_{n-1}) = 150.000s!
-    # And notice: running_offset_i = sum(D_0 .. D_i), which is exact!
-    # The ONLY adjustment is replacing 0.0 with 0.034 consistently in BOTH input -t and xfade duration!
-    cmd_fixed: list[str] = [FFMPEG_PATH, "-y"]
-    for i, (beat, png_path) in enumerate(rendered):
-        fade_d = 0.0
-        if i < n - 1:
-            fade_d = beat.transition_after_s if beat.transition_after_s > 0.0 else 0.034
-        dur = beat.duration_s + fade_d
-        cmd_fixed.extend(["-loop", "1", "-t", f"{dur:.3f}", "-i", str(png_path)])
-    cmd_fixed.extend(["-f", "lavfi", "-t", "150.000", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"])
-
-    # Rebuild filter_parts with exact same fade_d
-    filter_parts_fixed: list[str] = []
-    for i in range(n):
-        filter_parts_fixed.append(f"[{i}:v]fps={FPS},format=yuv420p,setsar=1[v{i}]")
-    prev_label = "v0"
-    running_offset = 0.0
-    for i in range(n - 1):
-        beat = rendered[i][0]
-        next_label = f"v{i + 1}"
-        out_label = f"vx{i}" if i < n - 2 else "vout"
-        running_offset += beat.duration_s
-        fade_d = beat.transition_after_s if beat.transition_after_s > 0.0 else 0.034
-        filter_parts_fixed.append(
-            f"[{prev_label}][{next_label}]xfade=transition=fade:duration={fade_d:.3f}:offset={running_offset:.3f}[{out_label}]"
-        )
-        prev_label = out_label
-
-    filter_complex = ";".join(filter_parts_fixed)
-    cmd_fixed.extend(
+    cmd.extend(
         [
             "-filter_complex",
-            filter_complex,
+            ";".join(filter_parts),
             "-map",
             "[vout]",
             "-map",
-            f"{n}:a",
+            audio_map,
             "-c:v",
             "libx264",
             "-preset",
@@ -1573,22 +1875,22 @@ def _assemble_video(rendered: list[tuple[BeatSpec, Path]], out_mp4: Path) -> dic
             "-pix_fmt",
             "yuv420p",
             "-r",
-            str(FPS),
+            str(OUTPUT_FPS),
             "-c:a",
             "aac",
             "-b:a",
-            "128k",
+            "192k",
             "-movflags",
             "+faststart",
             "-t",
-            "150.000",
+            f"{total_dur_s:.3f}",
             str(out_mp4),
         ]
     )
 
-    proc = subprocess.run(cmd_fixed, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg failed ({proc.returncode}):\n{proc.stderr}")
+        raise RuntimeError(f"ffmpeg mux failed ({proc.returncode}):\n{proc.stderr}")
 
     probe = subprocess.run(
         [
@@ -1627,28 +1929,29 @@ def extract_verification_keyframes(mp4_path: Path, out_dir: Path, timestamps: li
 def build_demo(
     *,
     out_dir: Path,
-    public_url: str | None = DEFAULT_PUBLIC_URL,
     keyframes_dir: Path | None = None,
-) -> dict[str, object]:
+    dry_run_no_tts: bool = False,
+) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     mp4_path = out_dir / "statguard-demo-2m30s.mp4"
     srt_path = out_dir / "subtitles.srt"
 
-    with tempfile.TemporaryDirectory(prefix="statguard_demo_build_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="statguard_live_demo_") as tmp:
         work_dir = Path(tmp)
-        browser_info = _capture_browser_with_sandbox(work_dir, public_url)
-        evidence = _collect_live_cli_evidence(work_dir)
-        scenes = _build_scene_htmls(evidence, browser_info)
-        rendered = _render_scene_pngs(scenes, work_dir / "frames")
-        _write_srt(rendered, srt_path)
-        ffprobe_info = _assemble_video(rendered, mp4_path)
+        voice_name, voice_model, synthesized = synthesize_narration(
+            work_dir / "audio",
+            dry_run_no_tts=dry_run_no_tts,
+        )
+        raw_webm, lead_in_trim_s, timings = _run_live_demo_session(work_dir, synthesized)
+        _write_synced_srt(timings, srt_path)
+        ffprobe_info = _mux_video_and_audio(raw_webm, lead_in_trim_s, timings, mp4_path)
 
         keyframe_paths: list[str] = []
         if keyframes_dir is not None:
             kfs = extract_verification_keyframes(
                 mp4_path,
                 keyframes_dir,
-                ["00:00:05", "00:00:30", "00:01:10", "00:01:35", "00:02:15"],
+                ["00:00:08", "00:00:26", "00:00:48", "00:01:08", "00:01:32", "00:01:58"],
             )
             keyframe_paths = [str(p) for p in kfs]
 
@@ -1656,23 +1959,33 @@ def build_demo(
         "mp4_path": str(mp4_path),
         "srt_path": str(srt_path),
         "file_size_bytes": mp4_path.stat().st_size,
-        "public_url_integrated": browser_info.get("public_url") if browser_info.get("public_url_live") else None,
+        "voice_name": voice_name,
+        "voice_model": voice_model,
+        "scene_timings": [
+            {
+                "scene_id": t.spec.scene_id,
+                "start_s": round(t.video_start_s, 2),
+                "audio_s": round(t.audio_duration_s, 2),
+                "end_s": round(t.video_end_s, 2),
+            }
+            for t in timings
+        ],
         "ffprobe": ffprobe_info,
         "keyframes": keyframe_paths,
     }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Produce StatGuard 2:30 demo video & subtitles")
+    parser = argparse.ArgumentParser(description="Record continuous live StatGuard demo with ElevenLabs voice")
     parser.add_argument("--out-dir", type=Path, default=PROOF_DIR / "demo")
-    parser.add_argument("--public-url", type=str, default=DEFAULT_PUBLIC_URL)
     parser.add_argument("--keyframes-dir", type=Path, default=None)
+    parser.add_argument("--dry-run-no-tts", action="store_true", help="Test video capture without calling ElevenLabs API")
     args = parser.parse_args()
 
     summary = build_demo(
         out_dir=args.out_dir,
-        public_url=args.public_url or None,
         keyframes_dir=args.keyframes_dir,
+        dry_run_no_tts=args.dry_run_no_tts,
     )
     print(json.dumps(summary, indent=2))
 

@@ -1,6 +1,18 @@
+/**
+ * Track 01 Wiring Check #1 — Persistent Visitor ID (`vis_<uuid>`).
+ *
+ * Assigns and persists a stable anonymous visitor identity in `localStorage`
+ * (or adopts `?visitor_id=vis_...` for reproducible judge/QA sessions) so
+ * Flagsmith hashes the same visitor into the same experiment arm across
+ * reloads without leaking PII or triggering SRM via per-render UUID churn.
+ */
 export const VISITOR_ID_STORAGE_KEY = 'statguard_visitor_id';
 const VISITOR_ID_PREFIX = 'vis_';
 
+/**
+ * Generates an RFC 4122 v4 UUID using Web Crypto when available, falling back
+ * to Math.random only in constrained runtimes without `crypto`.
+ */
 function createUuid(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
@@ -27,6 +39,12 @@ export function isValidVisitorId(value: string | null | undefined): value is str
   return typeof value === 'string' && /^vis_[a-zA-Z0-9_-]{6,}$/.test(value.trim());
 }
 
+/**
+ * Resolves the sticky visitor identity with SSR and restricted-storage safety:
+ * 1. Returns an ephemeral ID when `window` is unavailable (SSR / Node).
+ * 2. Honors `?visitor_id=vis_...` query overrides and persists them locally.
+ * 3. Reuses existing `localStorage` identity or mints and stores a fresh one.
+ */
 export function getOrCreateVisitorId(): string {
   if (typeof window === 'undefined') {
     return generateVisitorId();
@@ -53,6 +71,10 @@ export function getOrCreateVisitorId(): string {
   }
 }
 
+/**
+ * Rotates to a fresh visitor ID for live bucketing demos ("Rotate" / "New Visitor ID"),
+ * syncing `localStorage` and updating `?visitor_id=` in the URL if present.
+ */
 export function rotateVisitorId(): string {
   const nextId = generateVisitorId();
   if (typeof window !== 'undefined') {

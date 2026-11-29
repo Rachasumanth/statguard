@@ -1,63 +1,27 @@
 1
-00:00:00,000 --> 00:00:08,000
-Most feature-flag teams ship experiments the moment a dashboard turns green—even when the 95% credible interval crosses zero—and leave dead flag branches behind.
+00:00:00,150 --> 00:00:18,379
+StatGuard runs live against Flagsmith (workspace_onboarding_mode): in Control (blank_canvas), authoring a contract from scratch triggers validation friction.
 
 2
-00:00:08,000 --> 00:00:15,000
-StatGuard + Workspace Sandbox fixes both: a real Flagsmith A/B test guarded by a Bayesian release agent, a mandatory human APPROVE gate, and automated dead-code cleanup.
+00:00:18,480 --> 00:00:39,914
+1-Click Preview inspects preloaded_starter with non-tracking protection; on Live Flagsmith, a real HTTP probe flushes $flag_exposure and first_run_completed (202).
 
 3
-00:00:15,000 --> 00:00:21,500
-Workspace Sandbox tests a real onboarding hypothesis using @flagsmith/flagsmith 12.6+: Visitor 1 receives control (blank_canvas) with identity pinned in localStorage.
+00:00:41,177 --> 00:00:59,220
+statguard doctor audits Flagsmith Cloud project 56960 / exp 1712: multivariate options, 50/50 weights, SDK flags, gojq array safety, and OSS fallback.
 
 4
-00:00:21,500 --> 00:00:27,500
-Clicking New Visitor ID buckets a second visitor into preloaded_starter—loading an interactive webhook & prompt spec with live HTTP request preview.
+00:00:59,271 --> 00:01:18,382
+Bayesian Mirage (502 sessions): 79.7% chance to win, 95% CI [-16.1%, +39.7%] crosses zero — statguard evaluate blocks (exit 2), needing 1,141 more sessions/arm.
 
 5
-00:00:27,500 --> 00:00:34,500
-Clicking Run Spec executes the verification trace, tracks first_run_completed once per session, and flushes events cleanly via flushEvents().
+00:01:18,432 --> 00:01:37,451
+Converged (800 sessions): SHIP_READY + HMAC challenge_id minted via statguard-mcp; human operator confirms in a real TTY via statguard confirm + APPROVE.
 
 6
-00:00:34,500 --> 00:00:42,000
-Blocking Flagsmith API requests demonstrates the 'delete Flagsmith test': the app cleanly collapses to DEFAULT_FLAGS (blank_canvas) with zero errors.
+00:01:37,501 --> 00:01:54,895
+statguard saves a .statguard/snapshots rollback receipt, archives workspace_onboarding_mode, and janitor prunes dead code (0 rg hits; npm run build && npm test PASS).
 
 7
-00:00:42,000 --> 00:00:51,000
-For transparent evaluation, our Flagsmith results combine live visits with cleanly disclosed deterministic sessions from our @flagsmith/nodejs traffic simulator and A/A baseline.
-
-8
-00:00:51,000 --> 00:01:00,000
-Flagsmith tracks primary goal first_run_completed and guardrail session_reset_or_error: on 502 mirage sessions, ~80% win probability hides a [-16.1%, +39.7%] credible interval.
-
-9
-00:01:00,000 --> 00:01:14,000
-Next, StatGuard evaluates the Bayesian Mirage dataset. Even at ~80% win probability, the 95% credible interval still spans negative territory—so StatGuard blocks with exit code 2.
-
-10
-00:01:14,000 --> 00:01:22,000
-Even when the primary metric clears zero (+45.8%, 100.0% win prob), StatGuard still blocks with BLOCKED_GUARDRAIL (exit 2) if session_reset_or_error regresses (+138.7%).
-
-11
-00:01:22,000 --> 00:01:30,000
-Once traffic converges to 800 sessions with our guardrail flat (-21.5%), StatGuard passes all statistical gates and launches the interactive ship_and_clean workflow.
-
-12
-00:01:30,000 --> 00:01:42,000
-StatGuard unlocks the ship gate (SRM p=0.0771, 95% CI [+26.9%, +83.0%], 100.0% win prob)—but still halts for explicit human confirmation at Type APPROVE.
-
-13
-00:01:42,000 --> 00:01:52,000
-Typing APPROVE completes the Flagsmith experiment, archives workspace_onboarding_mode, strips every losing branch (0 rg hits), and verifies passing app builds and tests.
-
-14
-00:01:52,000 --> 00:02:00,000
-StatGuard commits the clean repository onto chore/retire-workspace-onboarding-mode and opens a structured GitHub cleanup PR.
-
-15
-00:02:00,000 --> 00:02:12,000
-Finally, we packaged this entire workflow as flagsmith-statguard-ship, a Track 04 Agent Skill validated cleanly against agentskills.io with CLI v2+ --json --jq projections.
-
-16
-00:02:12,000 --> 00:02:30,000
-Projecting Flagsmith API responses through --json and --jq filters cuts payload token usage by 36.2% (1,522 to 971 tokens) while shipping experiments safely. Thanks for watching.
+00:01:57,233 --> 00:02:15,370
+Validated flagsmith-statguard-ship skill & 5-tool statguard-mcp server: flagsmith v2.0.0 --json --jq cuts inspect+gate tokens by 81.99% (1,960 -> 353 tokens).

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Deterministic Flagsmith experiment traffic simulator for Workspace Sandbox (`workspace_onboarding_mode`).
+ * Deterministic Flagsmith experiment traffic simulator for StatGuard — API Contract Bench (`workspace_onboarding_mode`).
  *
  * Usage:
  *   node scripts/traffic/simulate.mjs \
@@ -26,6 +26,8 @@ export const GUARDRAIL_EVENT = 'session_reset_or_error';
 export const DEFAULT_SEED = 42;
 export const DEFAULT_SANDBOX_API_URL = 'http://127.0.0.1:8000/api/v1/';
 export const DEFAULT_SANDBOX_EVENTS_URL = 'http://127.0.0.1:8000/api/';
+export const DEFAULT_OSS_API_URL = 'http://localhost:8000/api/v1/';
+export const DEFAULT_OSS_EVENTS_URL = 'http://localhost:8000/api/';
 export const DEFAULT_CLOUD_API_URL = 'https://edge.api.flagsmith.com/api/v1/';
 export const DEFAULT_CLOUD_EVENTS_URL = 'https://events.api.flagsmith.com/';
 
@@ -36,6 +38,16 @@ const MIN_IDENTITIES_PER_VARIANT = 50;
 const MIN_CONVERSIONS_PER_VARIANT = 5;
 const MAX_REGIME_ATTEMPTS = 1000;
 
+/**
+ * Simulation statistical regimes calibrated to Flagsmith's relative-lift + Bayesian
+ * guardrail gate (`compareProportionStats` matches `statguard_agent/stats.py`):
+ * - `aa`: equal 30% conversion, 8% guardrail -> 95% CI crosses 0 (blocks premature ship).
+ * - `mirage`: noisy +15% relative lift at n=502 (~80–88% win prob) whose 95% CI still
+ *   crosses 0, demonstrating why StatGuard refuses Bayesian-only mirages.
+ * - `guardrail`: +53% primary lift (`chanceToWin >= 95%`), but 22% vs 8% guardrail
+ *   regression triggers `BLOCKED_GUARDRAIL`.
+ * - `converged`: +53% primary lift with healthy 7.5% vs 8% guardrail -> safe to ship.
+ */
 export const MODE_CONFIGS = Object.freeze({
     smoke: {
         defaultCount: 20,
@@ -131,6 +143,11 @@ export function compareProportionStats(nc, kc, nt, kt, direction = 'up') {
     };
 }
 
+/**
+ * Evaluates each simulated session against the target statistical regime's CI and
+ * chance-to-win invariants (resampling deterministically from `seed` if needed) so
+ * proof runs reproducibly demonstrate A/A, Bayesian mirage, guardrail, and converged gates.
+ */
 function matchesModeStatisticalRegime(mode, nc, kc, gc, nt, kt, gt) {
     if (mode === 'smoke') {
         if (nc + nt >= 10) {
@@ -285,13 +302,19 @@ function deriveEventsUrl(apiUrl) {
 }
 
 export function resolveConnectionConfig(options = {}, env = process.env) {
-    const statguardMode = (env.STATGUARD_MODE || 'sandbox').toLowerCase();
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-    const envFilePath =
-        statguardMode === 'cloud'
-            ? path.join(repoRoot, '.env')
-            : path.join(repoRoot, '.env.sandbox');
-    const fileEnv = options.disableEnvFile ? {} : readEnvFile(envFilePath);
+    const dotEnvFile = options.disableEnvFile ? {} : readEnvFile(path.join(repoRoot, '.env'));
+    const statguardMode = (
+        env.STATGUARD_MODE ||
+        dotEnvFile.STATGUARD_MODE ||
+        'sandbox'
+    ).toLowerCase();
+
+    const fileEnv = options.disableEnvFile
+        ? {}
+        : statguardMode === 'sandbox'
+          ? readEnvFile(path.join(repoRoot, '.env.sandbox'))
+          : dotEnvFile;
 
     const pick = (...keys) => {
         for (const k of keys) {
@@ -319,27 +342,37 @@ export function resolveConnectionConfig(options = {}, env = process.env) {
     }
 
     const defaultApi =
-        statguardMode === 'cloud' ? DEFAULT_CLOUD_API_URL : DEFAULT_SANDBOX_API_URL;
-    const rawApiUrl =
-        options.apiUrl ||
-        pick('FLAGSMITH_API_URL', 'VITE_FLAGSMITH_API_URL') ||
-        defaultApi;
+        statguardMode === 'cloud'
+            ? DEFAULT_CLOUD_API_URL
+            : statguardMode === 'oss'
+              ? DEFAULT_OSS_API_URL
+              : DEFAULT_SANDBOX_API_URL;
+    const configuredApi = options.apiUrl || pick('FLAGSMITH_API_URL', 'VITE_FLAGSMITH_API_URL');
+    const rawApiUrl = configuredApi || defaultApi;
     const apiUrl = rawApiUrl.endsWith('/') ? rawApiUrl : `${rawApiUrl}/`;
 
     const rawEventsUrl =
         options.eventsUrl ||
         pick('FLAGSMITH_EVENTS_URL', 'VITE_FLAGSMITH_EVENTS_URL') ||
-        (options.apiUrl
+        (configuredApi
             ? deriveEventsUrl(apiUrl)
             : statguardMode === 'cloud'
               ? DEFAULT_CLOUD_EVENTS_URL
-              : DEFAULT_SANDBOX_EVENTS_URL);
+              : statguardMode === 'oss'
+                ? DEFAULT_OSS_EVENTS_URL
+                : DEFAULT_SANDBOX_EVENTS_URL);
     const eventsApiUrl = rawEventsUrl.endsWith('/') ? rawEventsUrl : `${rawEventsUrl}/`;
+
+    const featureName =
+        options.featureName ||
+        pick('FLAGSMITH_FEATURE_NAME', 'VITE_FLAGSMITH_FLAG_NAME') ||
+        FEATURE_NAME;
 
     return {
         environmentKey: String(rawKey).trim(),
         apiUrl,
         eventsApiUrl,
+        featureName,
     };
 }
 
@@ -376,11 +409,11 @@ export function parseArgs(argv) {
             parsed.help = true;
             continue;
         }
-        if (flag === '--verify-stickiness') {
+        if (token === '--verify-stickiness') {
             parsed.verifyStickiness = true;
             continue;
         }
-        if (flag === '--json') {
+        if (token === '--json') {
             parsed.json = true;
             continue;
         }
@@ -392,8 +425,9 @@ export function parseArgs(argv) {
         }
         if (flag === '--count') {
             const { value, nextIdx } = takeValue(argv, i, '--count');
-            const num = Number(value);
-            if (!Number.isInteger(num) || num <= 0) {
+            const trimmed = value.trim();
+            const num = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+            if (!Number.isSafeInteger(num) || num <= 0) {
                 throw new Error(`Invalid --count value "${value}": expected a positive integer.`);
             }
             parsed.count = num;
@@ -402,8 +436,9 @@ export function parseArgs(argv) {
         }
         if (flag === '--seed') {
             const { value, nextIdx } = takeValue(argv, i, '--seed');
-            const num = Number(value);
-            if (!Number.isInteger(num)) {
+            const trimmed = value.trim();
+            const num = /^-?\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+            if (!Number.isSafeInteger(num)) {
                 throw new Error(`Invalid --seed value "${value}": expected an integer.`);
             }
             parsed.seed = num;
@@ -503,14 +538,17 @@ export async function runSimulation(opts) {
         throw new Error(`Invalid seed "${seed}": expected an integer.`);
     }
 
-    const { environmentKey, apiUrl, eventsApiUrl } = resolveConnectionConfig({
+    const { environmentKey, apiUrl, eventsApiUrl, featureName } = resolveConnectionConfig({
         apiUrl: opts.apiUrl,
         eventsUrl: opts.eventsUrl,
         envKey: opts.envKey,
+        featureName: opts.featureName,
         disableEnvFile: opts.disableEnvFile,
     });
 
     const failureTracker = { warnings: [], errors: [] };
+    // Disable background interval (`flushInterval: 0`) and explicitly flush every 20 events
+    // (safely below `maxBuffer: 50`) so zero exposures or conversions drop under load.
     const flagsmith = new Flagsmith({
         environmentKey,
         apiUrl,
@@ -531,19 +569,19 @@ export async function runSimulation(opts) {
         let buffered = 0;
         for (let idx = 0; idx < count; idx++) {
             const identifier = `sim_${mode}_${seed}_${idx}`;
-            const flag = await flagsmith.getExperimentFlag(FEATURE_NAME, identifier);
+            const flag = await flagsmith.getExperimentFlag(featureName, identifier);
 
             if (flag.isDefault) {
                 throw new Error(
-                    `Flag "${FEATURE_NAME}" returned a default fallback for ${identifier}; verify experiment provisioning and endpoint connectivity.`
+                    `Flag "${featureName}" returned a default fallback for ${identifier}; verify experiment provisioning and endpoint connectivity.`
                 );
             }
             if (!flag.enabled) {
-                throw new Error(`Flag "${FEATURE_NAME}" is disabled for ${identifier}.`);
+                throw new Error(`Flag "${featureName}" is disabled for ${identifier}.`);
             }
 
             if (opts.verifyStickiness || idx < STICKINESS_SAMPLE_COUNT) {
-                const repeatFlag = await flagsmith.getExperimentFlag(FEATURE_NAME, identifier);
+                const repeatFlag = await flagsmith.getExperimentFlag(featureName, identifier);
                 assertStickyAssignment(identifier, flag, repeatFlag);
                 stickinessChecks += 1;
             }
@@ -609,8 +647,16 @@ export async function runSimulation(opts) {
             stickiness_verified: stickinessChecks > 0,
         };
     } finally {
-        await flagsmith.flushEvents();
-        await flagsmith.close();
+        try {
+            await flagsmith.flushEvents();
+        } catch {
+            // Preserve primary simulation error; close() below still performs final teardown.
+        }
+        try {
+            await flagsmith.close();
+        } catch {
+            // Ignore teardown errors when unwinding an existing failure.
+        }
     }
 }
 

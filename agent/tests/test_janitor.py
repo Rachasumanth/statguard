@@ -1,8 +1,10 @@
-"""Unit tests for Dead-Code Janitor against fixture apps and a temporary copy of real `app/`."""
+"""Unit tests for Dead-Code Janitor against fixture apps, custom --app-dir paths, and real `app/`."""
 
 from __future__ import annotations
 
+import json
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -10,20 +12,36 @@ import pytest
 from statguard_agent.janitor import (
     JanitorError,
     apply_dead_code_cleanup,
+    create_cleanup_branch_and_pr,
     plan_dead_code_cleanup,
     scan_dead_code,
     verify_plan_clears_references,
 )
+from statguard_agent.models import EvaluationReport, Verdict
 
 REAL_APP_DIR = Path(__file__).resolve().parents[2] / "app"
 
 
-def _create_fixture_app(root: Path) -> Path:
-    app_dir = root / "app"
+def _create_fixture_app(root: Path, subdir: str = "app") -> Path:
+    app_dir = root if subdir == "." else (root / subdir)
     comp_dir = app_dir / "src" / "components"
     cfg_dir = app_dir / "src" / "config"
-    comp_dir.mkdir(parents=True)
-    cfg_dir.mkdir(parents=True)
+    comp_dir.mkdir(parents=True, exist_ok=True)
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+
+    (app_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "fixture-app",
+                "version": "1.0.0",
+                "scripts": {
+                    "build": "node -e \"process.exit(0)\"",
+                    "test": "node -e \"process.exit(0)\"",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
 
     (cfg_dir / "flagsmithConfig.ts").write_text(
         "\n".join(
@@ -173,6 +191,71 @@ def test_clean_blank_canvas_winner_also_works(tmp_path: Path) -> None:
     ws_text = (app_dir / "src/components/OnboardingWorkspace.tsx").read_text(encoding="utf-8")
     assert "const mode = 'blank_canvas';" in ws_text
     assert "      <BlankCanvasEditor />" in ws_text
+
+
+@pytest.mark.parametrize("custom_subdir", ["packages/web", "frontend", "."])
+def test_dynamic_app_dir_diff_pr_and_git_commit(tmp_path: Path, custom_subdir: str) -> None:
+    """Verify janitor works for arbitrary --app-dir paths (no hardcoded `app` / `a/app/`)."""
+    app_dir = _create_fixture_app(tmp_path, subdir=custom_subdir)
+    # Create a .statguard snapshot file containing the flag name; janitor must ignore .statguard/
+    snap_dir = tmp_path / ".statguard" / "snapshots"
+    snap_dir.mkdir(parents=True)
+    (snap_dir / "1-test.json").write_text('{"feature_name": "workspace_onboarding_mode"}\n', encoding="utf-8")
+
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "StatGuard Test"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
+
+    plan = plan_dead_code_cleanup(
+        app_dir,
+        "workspace_onboarding_mode",
+        "preloaded_starter",
+        known_variants={"blank_canvas", "preloaded_starter", "control"},
+        repo_root=tmp_path,
+    )
+    verify_plan_clears_references(plan)
+
+    expected_prefix = "a/" if custom_subdir == "." else f"a/{custom_subdir}/"
+    assert f"--- {expected_prefix}src/components/OnboardingWorkspace.tsx" in plan.diff_preview
+    assert "a/app/" not in plan.diff_preview
+
+    assert apply_dead_code_cleanup(plan) == 0
+
+    report = EvaluationReport(
+        experiment_id=1,
+        feature_name="workspace_onboarding_mode",
+        verdict=Verdict.SHIP_READY,
+        srm_p_value=0.78,
+        winning_variant="preloaded_starter",
+        winning_variant_id=21,
+        goal_metrics=[],
+        guardrail_metrics=[],
+        reasons=["All gates passed"],
+    )
+    branch, commit_sha, _pr_url, pr_payload = create_cleanup_branch_and_pr(
+        repo_root=tmp_path,
+        report=report,
+        plan=plan,
+        skip_pr=True,
+        dry_run=False,
+    )
+    assert branch == "chore/retire-workspace-onboarding-mode"
+    assert commit_sha is not None
+    expected_rg = "." if custom_subdir == "." else f"{custom_subdir}/"
+    assert f"rg workspace_onboarding_mode {expected_rg}" in pr_payload["body"]
+    assert "rg workspace_onboarding_mode app/" not in pr_payload["body"]
+
+    changed_files = subprocess.run(
+        ["git", "show", "--name-only", "--pretty=", commit_sha],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout.splitlines()
+    expected_ws = "src/components/OnboardingWorkspace.tsx" if custom_subdir == "." else f"{custom_subdir}/src/components/OnboardingWorkspace.tsx"
+    assert expected_ws in changed_files
 
 
 def test_unmarked_reference_raises_janitor_error(tmp_path: Path) -> None:

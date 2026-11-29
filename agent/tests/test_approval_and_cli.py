@@ -1,4 +1,4 @@
-"""Tests for interactive human approval gate and CLI `evaluate`, `ship`, and `scan-dead-code`."""
+"""Tests for interactive human approval gate and CLI `evaluate`, `doctor`, `confirm`, `ship`, and `scan-dead-code`."""
 
 from __future__ import annotations
 
@@ -16,6 +16,12 @@ import pytest
 from statguard_agent.approval import APPROVAL_PROMPT, prompt_for_approval
 from statguard_agent.cli import main
 from statguard_agent.models import EXIT_ABORTED, EXIT_BLOCKED, EXIT_ERROR, EXIT_OK
+from statguard_agent.security import create_challenge, get_challenge
+
+
+class _FakeTTY(io.StringIO):
+    def isatty(self) -> bool:
+        return True
 
 
 def test_prompt_for_approval_exact_match_and_rejections() -> None:
@@ -27,22 +33,26 @@ def test_prompt_for_approval_exact_match_and_rejections() -> None:
         assert prompt_for_approval(input_stream=io.StringIO(bad_input), output_stream=io.StringIO()) is False
 
 
-def _start_mock_flagsmith_server(scenario: str) -> tuple[HTTPServer, list[tuple[str, str, Any]]]:
+def _start_mock_flagsmith_server(
+    scenario: str,
+    *,
+    env_name: str = "Development",
+) -> tuple[HTTPServer, list[tuple[str, str, Any]]]:
     mutations: list[tuple[str, str, Any]] = []
 
     if scenario == "mirage":
-        goal_c = {"n": 247, "sum": 75.0}
-        goal_v = {"n": 255, "sum": 89.0}
-        goal_inf = {"lift": 0.1494, "ci_low": -0.141, "ci_high": 0.44, "chance_to_win": 0.842}
-        guard_c = {"n": 247, "sum": 20.0}
-        guard_v = {"n": 255, "sum": 20.0}
-        guard_inf = {"lift": -0.03, "ci_low": -0.45, "ci_high": 0.39, "chance_to_win": 0.56}
+        goal_c = {"n": 259, "sum": 81.0, "sum_squares": 81.0}
+        goal_v = {"n": 243, "sum": 85.0, "sum_squares": 85.0}
+        goal_inf = {"lift": 0.118478, "ci_low": -0.160529, "ci_high": 0.397485, "chance_to_win": 0.797375}
+        guard_c = {"n": 259, "sum": 23.0, "sum_squares": 23.0}
+        guard_v = {"n": 243, "sum": 13.0, "sum_squares": 13.0}
+        guard_inf = {"lift": -0.397567, "ci_low": -0.794269, "ci_high": -0.000864, "chance_to_win": 0.975249}
     else:
-        goal_c = {"n": 400, "sum": 120.0}
-        goal_v = {"n": 405, "sum": 182.0}
+        goal_c = {"n": 400, "sum": 120.0, "sum_squares": 120.0}
+        goal_v = {"n": 405, "sum": 182.0, "sum_squares": 182.0}
         goal_inf = {"lift": 0.4979, "ci_low": 0.2286, "ci_high": 0.7673, "chance_to_win": 0.9998}
-        guard_c = {"n": 400, "sum": 32.0}
-        guard_v = {"n": 405, "sum": 31.0}
+        guard_c = {"n": 400, "sum": 32.0, "sum_squares": 32.0}
+        guard_v = {"n": 405, "sum": 31.0, "sum_squares": 31.0}
         guard_inf = {"lift": -0.0432, "ci_low": -0.491, "ci_high": 0.404, "chance_to_win": 0.575}
 
     class Handler(BaseHTTPRequestHandler):
@@ -58,14 +68,16 @@ def _start_mock_flagsmith_server(scenario: str) -> tuple[HTTPServer, list[tuple[
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
-            if self.path == "/api/v1/environments/fs_sandbox_client_key/":
-                self._send(200, {"id": 1, "project": 1, "api_key": "fs_sandbox_client_key"})
-            elif self.path == "/api/v1/environments/fs_sandbox_client_key/experiments/1/":
+            path = self.path.split("?")[0]
+            if path == "/api/v1/environments/fs_sandbox_client_key/":
+                self._send(200, {"id": 1, "name": env_name, "project": 1, "api_key": "fs_sandbox_client_key"})
+            elif path == "/api/v1/environments/fs_sandbox_client_key/experiments/1/":
                 self._send(
                     200,
                     {
                         "id": 1,
                         "name": "Workspace Onboarding Mode Test",
+                        "hypothesis": "Preloaded starter lifts first_run_completed",
                         "status": "running",
                         "feature": 10,
                         "metrics": [
@@ -73,6 +85,7 @@ def _start_mock_flagsmith_server(scenario: str) -> tuple[HTTPServer, list[tuple[
                             {"metric": 2, "expected_direction": "not_increase"},
                         ],
                         "experiment_rollout": {
+                            "rollout_percentage": 100,
                             "feature_state_value": {"type": "string", "value": "blank_canvas"},
                             "multivariate_feature_state_values": [
                                 {"multivariate_feature_option": 21, "percentage_allocation": 50}
@@ -80,7 +93,7 @@ def _start_mock_flagsmith_server(scenario: str) -> tuple[HTTPServer, list[tuple[
                         },
                     },
                 )
-            elif self.path == "/api/v1/environments/fs_sandbox_client_key/experiment-metrics/":
+            elif path == "/api/v1/environments/fs_sandbox_client_key/experiment-metrics/":
                 self._send(
                     200,
                     [
@@ -100,25 +113,58 @@ def _start_mock_flagsmith_server(scenario: str) -> tuple[HTTPServer, list[tuple[
                         },
                     ],
                 )
-            elif self.path == "/api/v1/projects/1/features/10/":
+            elif path == "/api/v1/environments/fs_sandbox_client_key/warehouse-connections/":
+                self._send(200, [{"id": 1, "warehouse_type": "flagsmith", "status": "connected"}])
+            elif path == "/api/v1/flags/":
+                self._send(
+                    200,
+                    [
+                        {
+                            "id": 1,
+                            "feature": {"id": 10, "name": "workspace_onboarding_mode", "type": "MULTIVARIATE"},
+                            "enabled": True,
+                            "feature_state_value": "blank_canvas",
+                        }
+                    ],
+                )
+            elif path == "/api/v1/features/featurestates/":
+                self._send(
+                    200,
+                    {
+                        "results": [
+                            {
+                                "id": 10,
+                                "enabled": True,
+                                "feature_state_value": {"type": "unicode", "string_value": "blank_canvas"},
+                                "multivariate_feature_state_values": [
+                                    {"multivariate_feature_option": 21, "percentage_allocation": 50}
+                                ],
+                            }
+                        ]
+                    },
+                )
+            elif path == "/api/v1/projects/1/features/10/":
                 self._send(
                     200,
                     {
                         "id": 10,
                         "name": "workspace_onboarding_mode",
+                        "default_enabled": True,
+                        "initial_value": "blank_canvas",
+                        "is_archived": False,
                         "multivariate_options": [
                             {"id": 21, "string_value": "preloaded_starter", "key": "preloaded_starter"}
                         ],
                     },
                 )
-            elif self.path == "/api/v1/environments/fs_sandbox_client_key/experiments/1/results/":
+            elif path == "/api/v1/environments/fs_sandbox_client_key/experiments/1/results/":
                 self._send(
                     200,
                     {
                         "results": {
                             "as_of": "2026-11-28T20:00:00Z",
                             "payload": {
-                                "srm_p_value": 0.78,
+                                "srm_p_value": 0.475156 if scenario == "mirage" else 0.78,
                                 "metrics": [
                                     {
                                         "metric_id": 1,
@@ -161,8 +207,8 @@ def _start_mock_flagsmith_server(scenario: str) -> tuple[HTTPServer, list[tuple[
     return server, mutations
 
 
-def _init_temp_git_repo(root: Path) -> Path:
-    app_dir = root / "app"
+def _init_temp_git_repo(root: Path, app_subdir: str = "app") -> Path:
+    app_dir = root / app_subdir
     (app_dir / "src").mkdir(parents=True)
     (app_dir / "package.json").write_text(
         json.dumps(
@@ -222,11 +268,55 @@ def test_cli_evaluate_exit_codes_and_json(
         monkeypatch.setenv("FLAGSMITH_ENVIRONMENT_KEY", "fs_sandbox_client_key")
         monkeypatch.setenv("FLAGSMITH_API_KEY_127_0_0_1_" + str(server.server_port), "fs_sandbox_admin_token")
 
-        rc = main(["evaluate", "--experiment-id", "1", "--json"])
+        rc = main(["evaluate", "--experiment-id", "1", "--repo-root", str(tmp_path), "--json"])
         assert rc == EXIT_BLOCKED
         payload = json.loads(capsys.readouterr().out)
         assert payload["verdict"] == "BLOCKED_INCONCLUSIVE"
-        assert payload["goal_metrics"][0]["additional_sessions_needed_per_arm"] > 0
+        assert payload["goal_metrics"][0]["additional_sessions_needed_per_arm"] == 1141
+    finally:
+        server.shutdown()
+
+
+def test_cli_doctor_json_and_confirm_tty_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    server, _ = _start_mock_flagsmith_server("converged")
+    try:
+        monkeypatch.setenv("STATGUARD_MODE", "sandbox")
+        monkeypatch.setenv("FLAGSMITH_ADMIN_API_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setenv("FLAGSMITH_ENVIRONMENT_KEY", "fs_sandbox_client_key")
+
+        rc_doc = main(["doctor", "--experiment-id", "1", "--repo-root", str(tmp_path), "--json"])
+        assert rc_doc == EXIT_OK
+        doc_payload = json.loads(capsys.readouterr().out)
+        assert doc_payload["healthy"] is True
+        assert doc_payload["status"] in ("PASS", "WARN")
+        assert len(doc_payload["checks"]) == 7
+
+        chg = create_challenge(
+            experiment_id=1,
+            feature_name="workspace_onboarding_mode",
+            winning_variant="preloaded_starter",
+            winning_variant_id=21,
+            repo_root=tmp_path,
+        )
+
+        # Non-TTY stdin must be refused so agents cannot pipe APPROVE
+        monkeypatch.setattr("sys.stdin", io.StringIO("APPROVE\n"))
+        rc_nontty = main(["confirm", chg.challenge_id, "--repo-root", str(tmp_path)])
+        assert rc_nontty == EXIT_ERROR
+        assert get_challenge(chg.challenge_id, repo_root=tmp_path).status == "pending"
+        capsys.readouterr()
+
+        # Real TTY APPROVE confirms cleanly
+        monkeypatch.setattr("sys.stdin", _FakeTTY("APPROVE\n"))
+        rc_tty = main(["confirm", chg.challenge_id, "--repo-root", str(tmp_path), "--json"])
+        assert rc_tty == EXIT_OK
+        confirm_out = json.loads(capsys.readouterr().out)
+        assert confirm_out["confirmed"] is True
+        assert confirm_out["status"] == "confirmed"
     finally:
         server.shutdown()
 
@@ -250,6 +340,33 @@ def test_cli_ship_blocks_without_prompt_when_inconclusive(
         server.shutdown()
 
 
+def test_cli_ship_prod_guard_blocks_without_allow_prod(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server, mutations = _start_mock_flagsmith_server("converged", env_name="Production")
+    repo = _init_temp_git_repo(tmp_path)
+    try:
+        monkeypatch.setenv("STATGUARD_MODE", "sandbox")
+        monkeypatch.setenv("FLAGSMITH_ADMIN_API_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setenv("FLAGSMITH_ENVIRONMENT_KEY", "fs_sandbox_client_key")
+        monkeypatch.delenv("STATGUARD_ALLOW_PROD", raising=False)
+
+        monkeypatch.setattr("sys.stdin", io.StringIO("APPROVE\n"))
+        rc_blocked = main(["ship", "--experiment-id", "1", "--repo-root", str(repo), "--skip-pr"])
+        assert rc_blocked == EXIT_ERROR
+        assert mutations == []
+
+        # --allow-prod permits shipping cleanly
+        monkeypatch.setattr("statguard_agent.client.FlagsmithClient._discover_cli", staticmethod(lambda: None))
+        monkeypatch.setattr("sys.stdin", io.StringIO("APPROVE\n"))
+        rc_ok = main(["ship", "--experiment-id", "1", "--repo-root", str(repo), "--allow-prod", "--skip-pr", "--json"])
+        assert rc_ok == EXIT_OK
+        assert len(mutations) == 2
+    finally:
+        server.shutdown()
+
+
 def test_cli_ship_abort_on_non_approve_and_eof(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -261,14 +378,12 @@ def test_cli_ship_abort_on_non_approve_and_eof(
         monkeypatch.setenv("FLAGSMITH_ADMIN_API_URL", f"http://127.0.0.1:{server.server_port}")
         monkeypatch.setenv("FLAGSMITH_ENVIRONMENT_KEY", "fs_sandbox_client_key")
 
-        # Lowercase 'approve' must abort with exit 3 and zero mutations
         monkeypatch.setattr("sys.stdin", io.StringIO("approve\n"))
         rc1 = main(["ship", "--experiment-id", "1", "--repo-root", str(repo), "--skip-pr"])
         assert rc1 == EXIT_ABORTED
         assert mutations == []
         assert (repo / "app/src/Blank.tsx").exists()
 
-        # EOF must abort with exit 3 and zero mutations
         monkeypatch.setattr("sys.stdin", io.StringIO(""))
         rc2 = main(["ship", "--experiment-id", "1", "--repo-root", str(repo), "--skip-pr"])
         assert rc2 == EXIT_ABORTED
@@ -302,13 +417,13 @@ def test_cli_ship_dry_run_on_approve_leaves_repo_clean(
         server.shutdown()
 
 
-def test_cli_ship_approve_skip_pr_completes_archives_cleans_and_commits(
+def test_cli_ship_approve_skip_pr_with_custom_app_dir_and_snapshot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     server, mutations = _start_mock_flagsmith_server("converged")
-    repo = _init_temp_git_repo(tmp_path)
+    repo = _init_temp_git_repo(tmp_path, app_subdir="packages/web")
     try:
         monkeypatch.setenv("STATGUARD_MODE", "sandbox")
         monkeypatch.setenv("FLAGSMITH_ADMIN_API_URL", f"http://127.0.0.1:{server.server_port}")
@@ -316,7 +431,19 @@ def test_cli_ship_approve_skip_pr_completes_archives_cleans_and_commits(
         monkeypatch.setattr("statguard_agent.client.FlagsmithClient._discover_cli", staticmethod(lambda: None))
         monkeypatch.setattr("sys.stdin", io.StringIO("APPROVE\n"))
 
-        rc = main(["ship", "--experiment-id", "1", "--repo-root", str(repo), "--skip-pr", "--json"])
+        rc = main(
+            [
+                "ship",
+                "--experiment-id",
+                "1",
+                "--repo-root",
+                str(repo),
+                "--app-dir",
+                "packages/web",
+                "--skip-pr",
+                "--json",
+            ]
+        )
         assert rc == EXIT_OK
 
         out = json.loads(capsys.readouterr().out)
@@ -328,6 +455,9 @@ def test_cli_ship_approve_skip_pr_completes_archives_cleans_and_commits(
         assert out["tests_passed"] is True
         assert out["branch_name"] == "chore/retire-workspace-onboarding-mode"
         assert out["pr_payload"]["mode"] == "skip-pr"
+        assert "rg workspace_onboarding_mode packages/web/" in out["pr_payload"]["body"]
+        assert Path(out["snapshot_path"]).is_file()
+        assert "flagsmith feature update workspace_onboarding_mode --unarchive" in out["rollback_command"]
 
         assert ("POST", "/api/v1/environments/fs_sandbox_client_key/experiments/1/complete/", {
             "rollout_decision": "variant",
@@ -335,8 +465,8 @@ def test_cli_ship_approve_skip_pr_completes_archives_cleans_and_commits(
         }) in mutations
         assert ("PATCH", "/api/v1/projects/1/features/10/", {"is_archived": True}) in mutations
 
-        assert not (repo / "app/src/Blank.tsx").exists()
-        assert "workspace_onboarding_mode" not in (repo / "app/src/Workspace.tsx").read_text(encoding="utf-8")
+        assert not (repo / "packages/web/src/Blank.tsx").exists()
+        assert "workspace_onboarding_mode" not in (repo / "packages/web/src/Workspace.tsx").read_text(encoding="utf-8")
 
         branch = subprocess.run(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],

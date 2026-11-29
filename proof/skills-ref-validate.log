@@ -12,13 +12,13 @@ EXIT_CODE=0
 --- STDOUT ---
 {
   "name": "flagsmith-statguard-ship",
-  "description": "Gate Flagsmith experiments (Bayesian CI/SRM/guardrails), enforce human APPROVE, complete rollout, archive flag, and clean dead code.",
+  "description": "Preflight Flagsmith setups, gate Bayesian CI/SRM/guardrails (OSS fallback), enforce prod guard & APPROVE, snapshot/rollback, ship winner, archive, and clean code.",
   "license": "MIT",
   "compatibility": "flagsmith CLI v2+, jq, python3 (statguard/app optional)",
   "allowed-tools": "Bash(flagsmith:*) Bash(jq:*) Bash(python3:*) Bash(statguard:*) Bash(git:*) Bash(gh:*)",
   "metadata": {
     "author": "StatGuard",
-    "version": "2.0.0",
+    "version": "2.1.0",
     "track": "Toggle Wars Track 04"
   }
 }

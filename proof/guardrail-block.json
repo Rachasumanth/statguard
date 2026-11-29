@@ -24,6 +24,7 @@
     "srm_p_value": 0.4795,
     "winning_variant": "preloaded_starter",
     "winning_variant_id": 1,
+    "inference_source": "flagsmith_warehouse",
     "goal_metrics": [
       {
         "metric_id": 1,
@@ -35,8 +36,10 @@
         "lift": 0.45823,
         "ci_low": 0.188638,
         "ci_high": 0.727822,
+        "crosses_zero": false,
         "chance_to_win": 0.999568,
-        "additional_sessions_needed_per_arm": 0
+        "additional_sessions_needed_per_arm": 0,
+        "inference_source": "flagsmith_warehouse"
       }
     ],
     "guardrail_metrics": [
@@ -50,8 +53,10 @@
         "lift": 1.386694,
         "ci_low": 0.523982,
         "ci_high": 2.249407,
+        "crosses_zero": false,
         "chance_to_win": 0.000815,
-        "additional_sessions_needed_per_arm": null
+        "additional_sessions_needed_per_arm": null,
+        "inference_source": "flagsmith_warehouse"
       }
     ],
     "reasons": [

@@ -1,17 +1,24 @@
-"""Human Approval Gate formatting and interactive confirmation."""
+"""Human Approval Gate formatting, doctor output, and interactive confirmation.
+
+WHY: Renders a statistical scorecard (lift, 95% credible interval, win probability, SRM,
+additional sessions needed) and the exact Dead-Code Janitor diff before asking the human
+operator for exact `APPROVE`, with untrusted Flagsmith hypothesis text XML-fenced.
+"""
 
 from __future__ import annotations
 
+import math
 import sys
 from typing import TextIO
 
-from .models import EvaluationReport, JanitorPlan, MetricEvaluation
+from .models import DoctorReport, EvaluationReport, JanitorPlan, MetricEvaluation
+from .security import fence_untrusted_text
 
 APPROVAL_PROMPT = "Type APPROVE to ship winner and clean up flag: "
 
 
 def _fmt_pct(val: float | None, *, signed: bool = False) -> str:
-    if val is None:
+    if val is None or not math.isfinite(val):
         return "n/a"
     fmt = "{:+.1f}%" if signed else "{:.1f}%"
     return fmt.format(val * 100.0)
@@ -43,9 +50,13 @@ def format_scorecard(report: EvaluationReport, plan: JanitorPlan | None = None) 
         f"Verdict:          {report.verdict.value}",
         f"Candidate/Winner: {report.winning_variant or 'n/a'} (option_id={report.winning_variant_id})",
         f"SRM p-value:      {report.srm_p_value if report.srm_p_value is not None else 'n/a'}",
-        "",
-        "Metrics:",
+        f"Inference Source: {report.inference_source}",
     ]
+    if report.environment_name:
+        lines.append(f"Environment:      {report.environment_name}")
+    if report.experiment_hypothesis:
+        lines.append(f"Hypothesis:       {fence_untrusted_text(report.experiment_hypothesis, field='hypothesis')}")
+    lines.extend(["", "Metrics:"])
     for g in report.goal_metrics:
         lines.append(_format_metric_line("GOAL", g))
     for gr in report.guardrail_metrics:
@@ -68,6 +79,26 @@ def format_scorecard(report: EvaluationReport, plan: JanitorPlan | None = None) 
         if plan.diff_preview:
             lines.extend(["", plan.diff_preview.rstrip()])
 
+    return "\n".join(lines)
+
+
+def format_doctor_report(report: DoctorReport) -> str:
+    """Format a human-readable Preflight Experiment Doctor summary."""
+    lines: list[str] = [
+        f"=== StatGuard Preflight Doctor: {report.status} (mode={report.mode}, warehouse={report.warehouse_mode}) ===",
+        f"Environment: {report.environment_name or 'n/a'} | Experiment: {report.experiment_id or 'none'} | Feature: {report.feature_name or 'none'}",
+        "",
+        "Checks:",
+    ]
+    for chk in report.checks:
+        tag = {"pass": "PASS", "warn": "WARN", "fail": "FAIL"}.get(chk.status, chk.status.upper())
+        lines.append(f"  [{tag}] {chk.name}: {chk.message}")
+        if chk.fix:
+            lines.append(f"         Fix: {chk.fix}")
+    if report.fixes:
+        lines.extend(["", "Recommended Actions:"])
+        for fix in report.fixes:
+            lines.append(f"  * {fix}")
     return "\n".join(lines)
 
 

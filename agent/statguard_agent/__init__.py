@@ -1,7 +1,9 @@
-"""StatGuard: Bayesian release gatekeeper, human approval gate, and dead-code janitor."""
+"""StatGuard: Bayesian release gatekeeper, human approval gate, doctor, and dead-code janitor."""
 
 from .models import (
     DeadCodeScanReport,
+    DoctorCheck,
+    DoctorReport,
     EvaluationReport,
     MetricEvaluation,
     ShipReport,
@@ -10,6 +12,8 @@ from .models import (
 
 __all__ = [
     "DeadCodeScanReport",
+    "DoctorCheck",
+    "DoctorReport",
     "EvaluationReport",
     "MetricEvaluation",
     "ShipReport",
